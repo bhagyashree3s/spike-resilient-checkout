@@ -4,7 +4,9 @@
 //   - Every unit (seat or general-admission unit) has an integer id 1..N.
 //   - Free units live in B bucket sets, unit u in bucket u % B. Each bucket has
 //     its own hash tag ({event:b}) so buckets land on different Redis Cluster
-//     slots: one hot item is spread over many shards instead of one hot key.
+//     slots: one hot item is spread over many keys instead of one hot key.
+//     Which shard owns which slot is the cluster's choice, so the pre-drop
+//     checklist verifies the spread (proposal §2.4).
 //   - Allocation is a Lua script per bucket: SPOP a free unit and record an
 //     "in-flight" marker (sorted set, score = expiry ms) in the same slot,
 //     atomically. The marker tells the conservation check that the unit is on
@@ -83,9 +85,15 @@ func (p *Pool) bucketOf(unit int) int { return unit % p.buckets }
 func FreeKey(event string, b int) string     { return fmt.Sprintf("inv:{%s:%d}:free", event, b) }
 func InflightKey(event string, b int) string { return fmt.Sprintf("inv:{%s:%d}:inflight", event, b) }
 
-// Load replaces the free sets with exactly the given units. Use it to seed a
-// new event or to rebuild Redis from Postgres after losing it. Not safe while
-// the sale is live: pause sales first.
+// Load replaces the free sets with exactly the given units and deletes the
+// in-flight markers. Use it to seed a new event. It is not safe while
+// reservations are happening (a unit on its way to Postgres would lose its
+// marker and could be listed as free), so callers outside tests go through
+// worker.ResetPool, which refuses if the event had recent reservations. To
+// repair a live event, use worker.Conserve instead.
+//
+// The bucket count is fixed for an event's lifetime: unit u lives in bucket
+// u % B, so changing B means a full reset before the sale opens.
 func (p *Pool) Load(ctx context.Context, event string, free []int) error {
 	pipe := p.rdb.Pipeline()
 	for b := 0; b < p.buckets; b++ {
@@ -115,9 +123,19 @@ func (p *Pool) Load(ctx context.Context, event string, free []int) error {
 	return err
 }
 
-// AllocateAny takes any free unit. ok=false means sold out (as far as Redis knows).
+// AllocateAny takes any free unit. ok=false with a nil error means sold out
+// (as far as Redis knows).
+//
+// A bucket that errors (its shard failing over, a timeout) is skipped and the
+// next one tried, so one bad shard doesn't fail the requests that happen to
+// start there. If no unit was found and any bucket errored, the result is an
+// error, not "sold out": the failed bucket may still hold units. An error can
+// be ambiguous (the script ran but the reply was lost); that unit is left with
+// an in-flight marker and conservation returns it once the marker expires.
 func (p *Pool) AllocateAny(ctx context.Context, event string) (unit int, ok bool, err error) {
 	start := rand.IntN(p.buckets)
+	var failed int
+	var lastErr error
 	for i := 0; i < p.buckets; i++ {
 		b := (start + i) % p.buckets
 		if p.knownEmpty(event, b) {
@@ -129,13 +147,20 @@ func (p *Pool) AllocateAny(ctx context.Context, event string) (unit int, ok bool
 			continue
 		}
 		if err != nil {
-			return 0, false, err
+			if ctx.Err() != nil { // out of time: don't try the other buckets
+				return 0, false, err
+			}
+			failed, lastErr = failed+1, err
+			continue
 		}
 		u, err := strconv.Atoi(res)
 		if err != nil {
 			return 0, false, fmt.Errorf("bad unit %q in pool: %w", res, err)
 		}
 		return u, true, nil
+	}
+	if failed > 0 {
+		return 0, false, fmt.Errorf("no unit found, %d of %d buckets unavailable: %w", failed, p.buckets, lastErr)
 	}
 	return 0, false, nil
 }

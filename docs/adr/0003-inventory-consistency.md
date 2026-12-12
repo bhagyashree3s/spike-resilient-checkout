@@ -31,7 +31,7 @@ Users are global, and the target is 99.95% availability. Under a network partiti
 
 **Negative**
 - Users far from the home region pay extra RTT on the reservation path. We stay within p99 < 500 ms by terminating TLS at the edge and keeping server time around 70 ms.
-- A home-region outage pauses that event's sale until DR promotion (RTO ≤ 15 min). The waiting room holds users at the edge meanwhile.
+- A home-region outage pauses that event's sale until DR promotion (RTO ≤ 15 min). Promotion is fenced: the old region's lease must expire first, and writes carry an ownership epoch, so the old region can't keep selling ([proposal §3.8](../proposal.md#38-multi-az--multi-region-replication-rporto)). The waiting room holds users at the edge meanwhile.
 
 ## Revisit when
 

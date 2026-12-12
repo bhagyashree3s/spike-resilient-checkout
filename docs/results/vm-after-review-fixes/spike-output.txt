@@ -1,0 +1,106 @@
+== PSP fault profile: latency 50-250ms, 5% declines, 2% charged-then-timeout, 1% charged-then-500, 1% hang, 1% 500-before-charge
+== seeding e2e-spike with 4000 units (hold TTL 20s)
+{"time":"2026-12-12T14:02:22.328140185+05:30","level":"INFO","msg":"seeded","event":"e2e-spike","units":4000,"hold_ttl":"20s"}
+pool for e2e-spike: 4000 free, 0 owned in Postgres
+== wave 1: 12000 users, ramp to 1500 arrivals/s; chaos fires mid-wave
+chaos: PSP outage for 10s (until 14:02:40)
+chaos: put 200 owned units back into Redis free sets (simulated lost writes)
+spike: 12000 users, 0 -> 1500 arrivals/s over 10s, 300 admitted at once
+
+finished in 54.108s (arrivals took 13.001s); 17986 HTTP requests, 332 req/s avg, 716 client retries
+
+latency (ms)        count       p50       p95       p99       max
+reserve             12000      10.2      66.3      86.3     117.1
+checkout             4428     140.5     251.6    2004.3    2044.8
+status               1558       0.9       6.1      17.9      72.6
+waiting room        12000   22010.5   23869.1   24046.4   24094.7
+
+user outcomes:
+  abandoned_hold                          885
+  checkout_error                           42
+  confirmed                              3234
+  confirmed_after_processing              250
+  declined_gave_up                          8
+  declined_retrying_with_new_card         173
+  payment_failed_after_processing           5
+  reserve_held                           4424
+  reserve_sold_out                       6494
+  reserve_unit_taken                     1082
+
+HTTP status by endpoint (0 = client-side timeout or network error):
+  checkout 200                           3234
+  checkout 202                            255
+  checkout 402                            181
+  checkout 503                            758
+  reserve 201                            4424
+  reserve 409                            7576
+  status 200                             1558
+== waiting for abandoned holds to expire, then wave 2 buys what was released
+spike: 30000 users, 0 -> 3000 arrivals/s over 5s, 300 admitted at once
+
+finished in 17.619s (arrivals took 12.5s); 30663 HTTP requests, 1740 req/s avg, 8 client retries
+
+latency (ms)        count       p50       p95       p99       max
+reserve             30000       2.5       7.4      31.9      73.3
+checkout              531     166.2     265.3    2005.0    2036.0
+status                132       1.2       5.6      11.5      12.1
+waiting room        30000       0.0      10.2     556.6     737.9
+
+user outcomes:
+  confirmed                               466
+  confirmed_after_processing               27
+  declined_retrying_with_new_card          29
+  payment_failed_after_processing           1
+  reserve_held                            494
+  reserve_sold_out                      29506
+
+HTTP status by endpoint (0 = client-side timeout or network error):
+  checkout 200                            466
+  checkout 202                             28
+  checkout 402                             29
+  checkout 503                              8
+  reserve 201                             494
+  reserve 409                           29506
+  status 200                              132
+== server metrics of interest
+flashsale_checkouts_total{result="confirmed"} 3978
+flashsale_checkouts_total{result="declined"} 216
+flashsale_checkouts_total{result="processing"} 246
+flashsale_checkouts_total{result="replay_processing"} 42
+flashsale_checkouts_total{result="unavailable"} 723
+flashsale_psp_calls_total{outcome="declined",caller="checkout"} 210
+flashsale_psp_calls_total{outcome="declined",caller="reconciler"} 6
+flashsale_psp_calls_total{outcome="not_attempted",caller="checkout"} 9
+flashsale_psp_calls_total{outcome="not_attempted",caller="reconciler"} 126
+flashsale_psp_calls_total{outcome="succeeded",caller="checkout"} 3743
+flashsale_psp_calls_total{outcome="succeeded",caller="reconciler"} 278
+flashsale_psp_calls_total{outcome="unknown",caller="checkout"} 241
+flashsale_psp_calls_total{outcome="unknown",caller="reconciler"} 5
+flashsale_holds_expired_total 7541
+flashsale_reconciler_payments_total{result="confirmed"} 278
+flashsale_reconciler_payments_total{result="declined"} 6
+flashsale_reconciler_payments_total{result="processing"} 131
+flashsale_inventory_repairs_total{kind="double_listed"} 200
+flashsale_inventory_repairs_total{kind="leaked"} 8
+flashsale_tickets_issued_total 3978
+flashsale_duplicate_messages_total 199
+== invariant check (waits for the reconciler to settle)
+
+event e2e-spike: 4000 units: 3978 sold, 22 held, 0 paying, 0 free | PSP ledger: 3978 kept charges, 216 declined, 0 refunded
+
+  [PASS] no unit sold twice                                   0 units with >1 order
+  [PASS] no unit with two live reservations                   0 units
+  [PASS] orders <= inventory                                  3978 orders for 4000 units
+  [PASS] each confirmed hold: 1 order + 1 paid payment        0 violations
+  [PASS] every order's reservation is CONFIRMED               0 orphan orders
+  [PASS] no customer charged twice (PSP ledger)               0 reservations with >1 kept charge
+  [PASS] no charge without an order (PSP ledger)              0 kept charges with no order
+  [PASS] no order without a kept charge                       0 orders
+  [PASS] inventory conserved (Redis free vs Postgres owned)   0 free, 4000 owned, 0 in flight, 0 double-listed, 0 leaked
+  [PASS] no overdue holds (sweeper keeping up)                0
+  [PASS] no unresolved payments                               0 PENDING/UNKNOWN
+  [PASS] no refunds outstanding                               0
+  [PASS] exactly one ticket per order                         0 orders without a ticket
+  [PASS] outbox drained                                       0 unpublished
+
+all invariants hold

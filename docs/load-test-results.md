@@ -11,6 +11,23 @@ All 14 correctness invariants held in every run: no unit sold twice, no customer
 
 On both machines the load generator ran on the same box as the service, so latency includes contention with the load generator itself.
 
+## What these tests show, and what they don't
+
+The final run pushed about 2,400 HTTP requests per second through one process on one laptop. The 150,000 "buyers" are simulated users arriving over about a minute and a half, at most 1,500 inside at once, not 150,000 open connections. That is enough contention to exercise every race and failure path below. It is far short of the brief's traffic.
+
+| Claim | Status | Evidence |
+|---|---|---|
+| No double sale: concurrency, hot seats, Redis losing writes, unknown INSERT outcomes | Tested | Spike + chaos runs; integration tests (`TestNoOversellUnderConcurrency`, `TestHotSeatHasExactlyOneWinner`, `TestRedisLostWritesCannotOversell`, `TestUnknownInsertOutcomeKeepsUnitOffSale`) |
+| Idempotent reservation and checkout: retries, duplicate clicks, reused keys | Tested | `TestReserveIsIdempotent`, `TestIdempotencyKeyStandsForOneRequest`, `TestConcurrentCheckoutClicksChargeOnce` |
+| No double charge and no charge without an order, against the PSP's own ledger | Tested | The invariant check after every run; `TestCrashAfterChargeIsCompletedByReconciler`, `TestNoReplayOutsidePSPIdempotencyWindow` |
+| Recovery from PSP outages and timeouts, crashes after a charge, consumer crashes, a failed Redis bucket, a lost Redis | Tested | Chaos in the spike runs; the tests listed in [proposal §3.7](proposal.md#37-handling-partial-failures) |
+| Checkout keeps database connections when reservations saturate | Tested (integration) | `TestCheckoutKeepsItsConnectionsWhenReservationsSaturate` |
+| Reservation latency under contention, one machine | Measured | p99 79 ms in the spike with faults, 4.4 ms in the baseline |
+| Origin capacity at the design's admitted rate (~8K reservation attempts/s, 20K/s headroom, [§1.6](proposal.md#16-capacity-model-back-of-the-envelope)) | Not shown | Needs the distributed k6 runs in [proposal §4.1](proposal.md#41-load-and-chaos-testing-plan) |
+| 500K req/s at the edge, 10M users in the waiting room | Not shown | The CDN and waiting room are bought ([ADR-0006](adr/0006-build-vs-buy.md)) and load-tested with the vendor's programme and the §4.1 spike profile |
+| Multi-region failover and fencing of a stale home region | Design only | [Proposal §3.8](proposal.md#38-multi-az--multi-region-replication-rporto) |
+| Production-like latency: separate load generators, network hops, a synchronous standby | Not shown | Every run shared one machine with its load generator |
+
 ## Scenario (`scripts/spike-test.sh`)
 
 | | |
@@ -132,14 +149,27 @@ The VM's first runs ([`results/vm-first-version/`](results/vm-first-version/)) f
 | A crashed consumer's un-acked messages stayed with its dead name | Orders without tickets after a pod reschedule | `XAUTOCLAIM` after 30 s idle | `TestCrashedConsumersMessagesAreReclaimed` |
 | Smaller issues: a false "sold out" on a failed first availability refresh; readiness failing when Redis is down (holders couldn't pay); no deadline on writes after the PSP call | — | Fixed | — |
 
+## Changes after these runs
+
+A code review after the runs above led to these changes, each with a test:
+
+- A database error while checking for a retried request was reported as `sold_out`. It is now a 503 with `Retry-After`.
+- A hold INSERT whose outcome is unknown (the deadline hit after it was sent) no longer puts its unit straight back on sale. The unit stays off sale until conservation sees what Postgres decided. When nothing reached Postgres, the unit is still released at once.
+- Reusing an `Idempotency-Key` for a different seat is refused (422), and malformed keys are rejected (400).
+- A failing Redis bucket is skipped instead of failing the request.
+- `rebuild-pool` repairs online by default. Wiping and reloading the pool is refused while the event has recent reservations.
+- Each workload has its own database pool: 40 connections per process, split 16 / 12 / 4 / 8.
+
+The Mac numbers above come from the code before these changes. Afterwards, the unit, integration (24 scenarios) and race-detector tests passed, and a scaled-down spike with the same faults on the VM (4,000 units, 12,000 buyers) passed all 14 invariants ([output](results/vm-after-review-fixes/)).
+
 ## Findings to carry into the design
 
 1. **Breakers must judge recent calls, not a time window.** A time window is slowest exactly when traffic is highest.
 2. **A breaker that fails fast needs a hold policy to match.** In the final run, 434 buyers gave up during the 10 s outage. Their holds were safe, but nothing told them that, and the test client stopped retrying after ~10 s. Pair the breaker with the `extend_holds` kill switch and a client message ("payments are paused, your seats are held"), so failing fast costs nobody their seat.
 3. **Reconciler throughput is a capacity item.** Size it for the rate UNKNOWNs appear during a PSP brownout, and page on payments unresolved past 5 minutes.
-4. **Ambiguous commits are real under deadline pressure.** Without the unique index and idempotency keys they become double sales or duplicate holds.
+4. **Ambiguous commits are real under deadline pressure.** Without the unique index and idempotency keys they become double sales or duplicate holds. A unit whose INSERT outcome is unknown now stays off sale until conservation has seen the outcome; `TestUnknownInsertOutcomeKeepsUnitOffSale` reproduces an INSERT that commits after the client gave up.
 5. **Self-healing is what makes "fail fast" safe.** Every leaked or double-listed unit in these runs was repaired automatically within seconds, including 1,000 stranded by an aborted earlier run.
-6. **Reads need their own path.** On the saturated VM, status polls shared the write pool and lost. In production they go to a replica or cache with their own pool.
+6. **Each workload needs its own connections.** On the saturated VM, status polls shared the write pool and lost. The service now gives reservations, checkout, status reads and workers separate pools. In production they are separate services with their own PgBouncer pools, and reads go to a replica or cache.
 
 ## Reproduce
 

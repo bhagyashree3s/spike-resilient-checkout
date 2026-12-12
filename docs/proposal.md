@@ -91,13 +91,13 @@ The Go prototype in this repo implements ideas 2–5 and the invariant checks of
 | Page loads, catalog, assets | bursty | CDN | ~0 |
 | Availability checks | ~50K req/s from admitted users | CDN (1 s) + per-pod snapshot | ~1 Redis call per pod per second |
 | Reservation attempts | admission ≈ 5K users/s × ~1.5 attempts ≈ **8K/s**; design for 20K/s | Reservation service → Redis | 20K Lua calls/s, spread over 16 buckets |
-| Postgres hold inserts | ≤ units released + resold ≈ 50–70K over the sale; burst ≈ 5K/s | Postgres primary | Sold-out attempts never reach it |
+| Postgres hold inserts | ≤ units released + resold ≈ 50–70K over the sale; burst ≈ 5K/s | Postgres primary | Sold-out attempts never write to it (one indexed read each, to recognise a retry) |
 | Payments | ≤ 50K attempts per drop; burst ≈ 300–500/s | PSP | Token bucket at 80% of the 1,000 TPS quota |
 | Async events | ~150K messages per drop | Kafka | Trivial for Kafka; partitions sized for consumer parallelism |
 
 **Postgres connections (Little's law):** 10K tx/s × 5 ms ≈ 50 busy connections. 30 pods × a 20-connection pool = 600 client connections, multiplexed by PgBouncer (transaction mode) onto about 100 server connections. Pool size × pod count is capped so it can't exceed `max_connections`.
 
-**Redis:** the allocator script does SPOP plus ZADD, roughly tens of µs of CPU, and one Redis thread handles well over 50K/s. At 20K/s a single key would technically cope. The 16 buckets are for headroom on 10× larger drops and for unscheduled bursts before the waiting room engages. They also limit the blast radius: a shard failover only affects the buckets on that shard (2 of 16 on an 8-primary cluster), not all of inventory.
+**Redis:** the allocator script does SPOP plus ZADD, roughly tens of µs of CPU, and one Redis thread handles well over 50K/s. At 20K/s a single key would technically cope. The 16 buckets are for headroom on 10× larger drops and for unscheduled bursts before the waiting room engages. They also limit the blast radius: a shard failover only affects the buckets on that shard (about 2 of 16 on an 8-primary cluster, once the pre-drop check has spread the slots), and the service skips those buckets until the shard is back.
 
 **Latency budget, reservation path (server side, home region, p99):** edge + WAF + token check 20 ms → gateway 5 ms → Redis 5 ms → Postgres insert with a synchronous standby 30 ms → service overhead 10 ms ≈ **70 ms**. That leaves room inside 500 ms for client RTT and tail effects. Far-away users add 150–250 ms RTT to the home region, which is why the edge terminates TLS and the gateway sits in the home region.
 
@@ -218,10 +218,12 @@ Confirmation then flows asynchronously. The outbox becomes an `order.confirmed` 
 **Units, not counters.** A counter (`available = 50000`) forces every buyer through one row. Instead, each sellable thing has a unit id, and a hold is a row that owns one unit. Two buyers of different units never touch the same row.
 
 **Redis: the fast allocator (not the source of truth).**
-- Free unit ids live in 16 Redis sets per event: `inv:{event:b}:free`, where unit `u` goes in bucket `u mod 16`. Each bucket has its own hash tag, so buckets land on different cluster slots and shards. That removes the hot key.
+- Free unit ids live in 16 Redis sets per event: `inv:{event:b}:free`, where unit `u` goes in bucket `u mod 16`. Each bucket has its own hash tag, so each is its own cluster slot. That removes the hot key. Which primary owns a slot is the cluster's choice: 16 buckets on 8 primaries is about 2 each on average, not guaranteed. The pre-drop checklist runs `CLUSTER KEYSLOT` on the event's 16 tags and moves slots before the sale if one primary has too many.
 - **Allocation is one Lua script per bucket.** It runs `SPOP` on a free unit and `ZADD` of an in-flight marker (score = expiry, 30 s), atomically. A specific-seat request uses `SREM` of that seat instead.
 - The service starts at a random bucket and keeps a 250 ms per-pod cache of known-empty buckets. A nearly sold-out event therefore doesn't cost 16 round trips per request.
-- **Sold-out requests end here** with no database work. That's why Postgres writes scale with inventory, not traffic.
+- **A failing bucket is skipped.** If a bucket's shard is failing over or times out, the service tries the next bucket instead of failing the request. If no unit was found and any bucket failed, the answer is 503 (retry), not sold out (`TestUnavailableBucketIsSkipped`).
+- **The bucket count is fixed per event.** Unit `u` lives in bucket `u mod 16`, so changing the count means a full pool reset before the sale opens.
+- **Sold-out requests end here** with no database write, so Postgres writes scale with inventory, not traffic. They cost one indexed read, to recognise a retry whose first response was lost. If that read fails, the answer is 503 with `Retry-After`, never sold out (`TestDatabaseErrorIsNotReportedAsSoldOut`).
 
 **Postgres: ownership.**
 - The hold is `INSERT INTO reservations (…) VALUES (…, 'HELD', now() + ttl)`.
@@ -232,8 +234,8 @@ Confirmation then flows asynchronously. The outbox becomes an `order.confirmed` 
 
 | Divergence | Cause | Effect | Repair |
 |---|---|---|---|
-| Unit free in Redis but owned in Postgres | Redis failover lost a `SPOP`; a hold insert timed out on the client but committed on the server | The next taker's insert hits the unique index, and the service silently takes another unit | Conservation job `SREM`s it within ~5 s |
-| Unit in neither | Crash between `SPOP` and `INSERT`; the sweeper's release was lost | Unit is temporarily unsellable | Conservation returns it once its in-flight marker has expired |
+| Unit free in Redis but owned in Postgres | Redis failover lost a `SPOP` | The next taker's insert hits the unique index, and the service silently takes another unit | Conservation job `SREM`s it within ~5 s |
+| Unit in neither | Crash between `SPOP` and `INSERT`; a hold `INSERT` with an unknown outcome that didn't commit; the sweeper's release was lost | Unit is temporarily unsellable | Conservation returns it once its in-flight marker has expired |
 
 Both happened in the load tests, and neither caused an error visible to a buyer. On a saturated VM they happened 215 and 504 times. On the Mac, 1,000 units stranded by an aborted earlier run were returned a few seconds after startup. See the [results](load-test-results.md).
 
@@ -379,9 +381,11 @@ Scale-up is aggressive (no stabilization, +100% per 15 s). Scale-down is slow (1
 | Client → edge | 10 s (client) | 4, jittered | — |
 | Gateway → service | 450 ms reserve, 9 s checkout | 0 | Outlier ejection per upstream pod |
 | Reservation → Redis | 250 ms per call, inside 400 ms | 0 | Separate pool; if Redis is down, fail closed (pause sale) or fall back to the Postgres allocator (§3.7) |
-| Reservation → Postgres | Request deadline (400 ms); `statement_timeout` | 0 | Bounded pool (20/pod in the §1.6 sizing; the prototype defaults to 40) behind PgBouncer |
+| Reservation → Postgres | Request deadline (400 ms); `statement_timeout` | 0 | A bounded pool per workload, behind PgBouncer (20/pod per service in the §1.6 sizing; the prototype splits 40 per process: reservations 16, checkout 12, status reads 4, workers 8) |
 | Payment → PSP | **3 s** (PSP p99 ≈ 3 s) | 0 inline | **Breaker:** trips at 50% failures over the last 100 calls (at least 20), opens 5 s, then 3 half-open probes. **Bulkhead:** 200 in flight/pod. **Token bucket:** 80% of PSP quota. |
 | Workers → PSP | 3 s | Replay later | Same breaker; bounded parallelism (32) |
+
+**Database connections are isolated too.** The HTTP bulkheads cap how many requests of each class run at once. A shared connection pool would still let a reservation flood take the connections checkout needs. In production, reservation and payment are separate services with their own pools and PgBouncer pools, and status reads go to a replica or cache. The prototype runs everything in one process, so it gives each workload its own pool (`store.OpenPools`). `TestCheckoutKeepsItsConnectionsWhenReservationsSaturate` fills the reservation pool and checks that a checkout still completes.
 
 Declines count as *success* for the breaker (the PSP is healthy and said no). Calls rejected locally (bulkhead full, rate limit) aren't counted at all.
 
@@ -397,7 +401,7 @@ Exactly-once *delivery* doesn't exist across a network. Exactly-once *effects* d
 
 | Operation | Key | Enforced by |
 |---|---|---|
-| `POST /reservations` | Client `Idempotency-Key` | Unique index `(event, user, key)`; a retry after sold-out still returns the original hold |
+| `POST /reservations` | Client `Idempotency-Key`: 1–128 visible ASCII characters, scoped to event + user | Unique index `(event, user, key)`; a retry after sold-out still returns the original hold. Reusing the key for a different seat is refused (422). Keys stay valid for the life of the event (reservation rows are kept until archival). |
 | `POST /checkout` | Reservation id (natural key) | Row lock + state machine (`HELD → PAYING` only once) + partial unique index *one live payment per reservation* |
 | PSP charge | `reservation_id:attempt` | PSP idempotency; replay returns the original charge |
 | Refund | `refund:payment_id` | PSP idempotency |
@@ -419,9 +423,12 @@ The *only* way to charge a reservation twice would be two attempts in flight at 
 | **Outbox relay crashes** after publish, before marking | Published again; consumers dedupe. | No loss, no duplicate effect. |
 | **Crash between Redis pop and Postgres insert** (or the request's deadline hits mid-call) | Unit has only an in-flight marker; after 30 s conservation returns it. | ~30 s of one unit being unsellable. *Saturated-VM load test: 504 repaired.* |
 | **Redis failover loses writes** | Owned units reappear as free; Postgres rejects the second owner; the service takes another unit; conservation cleans up. | No oversell. *Load tests: 200 injected. On the Mac, all were removed within ~1 s, before any buyer was offered one. On the saturated VM, 215 resell attempts were refused. 0 oversold.* |
-| **Hold insert times out on the client but commits on the server** | The service puts the unit back in Redis (it thinks the insert failed). The client retries with the same key and gets the original hold (200). The double-listed unit is caught by the unique index and removed by conservation. | *Saturated-VM load test: 47 replays returned the original hold.* |
-| **Whole Redis cluster lost** | Reservations fail fast, and the kill switch pauses them. Checkouts continue: they don't need Redis, and readiness only checks Postgres, so pods stay in the load balancer. `flashsale rebuild-pool` recomputes free = all − owned from Postgres (seconds for 50K units), then resume. Optional degraded mode: allocate from Postgres with `SELECT … FOR UPDATE SKIP LOCKED` at a lower admission rate. | Minutes of paused sales, no incorrect sales. |
+| **Hold insert times out on the client but commits on the server** | The service can't tell whether the INSERT committed, so it does *not* put the unit back on sale: the unit keeps its in-flight marker. When the marker expires (30 s, long after Postgres' 5 s `statement_timeout` has settled the INSERT), conservation returns the unit only if Postgres doesn't own it. The client retries with the same key and gets the original hold (200). When nothing reached Postgres (no free connection, or the server refused the row), the unit goes back on sale at once. | No unit offered to two buyers. *Tested: `TestUnknownInsertOutcomeKeepsUnitOffSale` reproduces a commit after the client's timeout; `TestCheckoutKeepsItsConnectionsWhenReservationsSaturate` covers the nothing-sent case. Saturated-VM load test: 47 replays returned the original hold.* |
+| **Whole Redis cluster lost** | Reservations fail fast, and the kill switch pauses them. Checkouts continue: they don't need Redis, and readiness only checks Postgres, so pods stay in the load balancer. `flashsale rebuild-pool` refills it from Postgres with a conservation pass (free = all − owned − in flight), which is safe even with sales running. The wipe-and-reload (`-reset`) is refused while the event has had reservations in the last 2 minutes. Then resume. Optional degraded mode: allocate from Postgres with `SELECT … FOR UPDATE SKIP LOCKED` at a lower admission rate. | Minutes of paused sales, no incorrect sales. |
 | **Postgres primary fails** | Managed failover to the synchronous standby (no committed data lost). In-flight requests fail and clients retry with the same keys. Check invariants after failover. | ~30–60 s of errors on writes. |
+| **Postgres unreachable when Redis says sold out** | The service can't check whether this is a retry of a request that already holds a unit, so it answers 503 + `Retry-After`, not sold out. | Nobody is told "sold out" while holding a unit. *Tested: `TestDatabaseErrorIsNotReportedAsSoldOut`.* |
+| **One Redis shard failing** | Its buckets error; the service skips them and allocates from the rest. | Sales continue from the other buckets. *Tested: `TestUnavailableBucketIsSkipped`.* |
+| **Payment still unknown when the PSP's idempotency window is about to close** (reconciler down for most of a day, or the PSP answering 5xx for that long) | The reconciler stops replaying at 23 h: replaying a key the PSP has forgotten could create a second charge. The payment stays UNKNOWN and the unit stays held. It has been paging as stuck since 5 min. A person looks the charge up in the PSP by metadata (`reservation_id`, idempotency key) or in the settlement report, then completes the order, refunds, or marks it failed if nothing was charged (§4.5). | Never charged twice by a replay. *Tested: `TestNoReplayOutsidePSPIdempotencyWindow`.* |
 
 ### 3.8 Multi-AZ / multi-region, replication, RPO/RTO
 
@@ -439,11 +446,18 @@ The *only* way to charge a reservation twice would be two attempts in flight at 
 
 **Why not multi-writer inventory?** Strong consistency across regions costs a cross-region round trip per reservation (100–250 ms), which blows the latency budget. Without it we risk oversell. For truly global drops, splitting the inventory between regions (e.g. 25K units each, rebalanced as each sells out) is a v2 option; see [ADR-0003](adr/0003-inventory-consistency.md).
 
+**Fencing the old writer.** A region can look dead to the control plane while it is still running and reachable by some clients. Promoting the DR replica then would give the event two writers. So ownership is a lease plus an epoch, kept in a strongly consistent store outside both regions (e.g. etcd or a managed lock service):
+- The home region holds a lease on the event (e.g. 10 s, renewed every 2 s). If it can't renew, it stops taking reservations and checkouts for that event before the lease runs out. It fences itself.
+- Promotion waits for the old lease to expire, plus a safety margin, then takes the lease with epoch + 1 and points the routing directory at the new region. Where possible, the old primary is also cut off directly (credentials revoked, instance stopped).
+- Writes carry the epoch. The database refuses a write whose epoch is older than the event's `owner_epoch` (one indexed row read inside each write transaction), so an old-region service that reaches the new primary is turned away. Outbox messages and PSP charge metadata carry the epoch too, so consumers and reconciliation can spot anything the old writer did.
+
+The lease wait is part of the 15-minute RTO. The prototype is single-region, so this is designed, not built.
+
 | Failure | Detection | Action | RPO | RTO |
 |---|---|---|---|---|
 | Pod / node | Readiness, liveness | LB removes; reschedule onto headroom | 0 | seconds |
 | AZ | Health checks, error rate | Traffic stays on 2 AZs (sized for it); Postgres standby promoted; Redis replicas promoted (lost writes repaired by conservation) | 0 | < 2 min |
-| Region | Synthetic probes, SLO burn | Waiting room shows "paused" (the edge is unaffected). Promote DR replica; rebuild Redis pool from Postgres; reconcile PSP charges since the last replicated LSN (PSP lookup by metadata); resume admission | ≤ 5 s data, **0 money** (PSP ledger reconciles) | ≤ 15 min |
+| Region | Synthetic probes, SLO burn | Waiting room shows "paused" (the edge is unaffected). Wait for the old region's lease to expire, then promote the DR replica with the next epoch; rebuild Redis pool from Postgres; reconcile PSP charges since the last replicated LSN (PSP lookup by metadata); resume admission | ≤ 5 s data, **0 money** (PSP ledger reconciles) | ≤ 15 min |
 | PSP | Breaker, error rate | Extend holds by flag; checkouts 503 + `Retry-After`; optional secondary PSP | — | PSP's |
 | Redis cluster | Errors, readiness | Pause sale; rebuild pool; resume | 0 (derived data) | < 2 min |
 
@@ -512,7 +526,9 @@ A region loss (RTO ≤ 15 min) would use most of a month's budget on its own. Th
 | 5% of consumer acks dropped | 2,596 redeliveries; exactly one ticket per order |
 | Reservation latency | p99 **79 ms** in the spike with faults, **4.4 ms** in the baseline; 0 requests shed |
 | Past saturation (2-vCPU VM) | Reserve p99 712 ms. The service shed 2,813 requests in microseconds instead of queueing them. Correctness unaffected. |
+| **Not shown by these tests** | 500K req/s at the edge, 10M queued users, origin capacity at the admitted rate, multi-region failover. One laptop ran ~2,400 req/s ([what the tests do and don't show](load-test-results.md#what-these-tests-show-and-what-they-dont)). |
 | **Bugs found** | <ul><li>The breaker opened 9.8 s into the outage on the fast machine (time window full of successes); it now judges the last 100 calls.</li><li>The first reconciler took up to 9 min to settle unknown payments; it now replays in parallel.</li><li>Locally refused PSP calls used up payment attempts.</li><li>A non-final PSP status could lead to a double charge.</li><li>Tests weren't isolated.</li></ul>All fixed, with tests. |
+| **Changed after code review** | Database errors no longer read as sold out; units whose INSERT outcome is unknown stay off sale; reused keys refused; failing buckets skipped; pool reset guarded; one connection pool per workload. Re-tested ([details](load-test-results.md#changes-after-these-runs)). |
 
 ### 4.2 Signals that matter
 
@@ -580,11 +596,15 @@ In production these run continuously as reconciliation jobs. In the prototype, t
 | Reservation p99 > 500 ms or 5xx rising | **Lower the admission rate** (admission controller override) | Check saturation: DB pool wait, Redis CPU, bulkhead full. Scale the hot tier (`kubectl patch hpa … minReplicas`) |
 | PSP errors / breaker flapping | **`extend_holds`** flag (+10 min for every PAYING/HELD), so nobody loses their seat to our dependency | Switch to the secondary PSP if contracted; banner: "Payments are slow — your seats are held" |
 | Oversell alarm or divergence spike | **`sale_paused`** (stops new reservations; checkouts continue) | Run conservation / `rebuild-pool`, verify invariants, resume |
-| Redis down | `sale_paused` | Restore cluster, `rebuild-pool`, resume (or switch to the Postgres allocator at a lower admission rate) |
+| Redis down | `sale_paused` | Restore cluster, `rebuild-pool` (online repair from Postgres), resume (or switch to the Postgres allocator at a lower admission rate) |
 | Postgres failover | Let it complete (~30–60 s); admission auto-backs off on errors | Post-failover invariant check before raising admission again |
 | Bot surge (bot score drift, one ASN dominating) | Tighten WAF rules; challenge everyone; raise account requirements | Void suspicious holds before they're paid |
-| Home region down | Waiting room shows "paused" (the edge is unaffected) | DR promotion runbook; reconcile PSP since the last replicated LSN; resume |
+| Home region down | Waiting room shows "paused" (the edge is unaffected) | Fence the old region (lease expiry, revoke access), promote DR with the next epoch (§3.8); reconcile PSP since the last replicated LSN; resume |
 | Ticket or email delays | Nothing user-facing is broken; watch outbox and consumer lag | Scale consumers; replay from Kafka |
+| Database connections exhausted (pool wait rising, 503s in one class) | Lower the admission rate | Check which pool is waiting (reservations, checkout, reads, workers). Checkout has its own pool, so a reservation flood shouldn't reach it. Add PgBouncer capacity only if Postgres CPU has room |
+| Stuck payments page (UNKNOWN > 5 min) | Check the PSP's status and the breaker; the reconciler keeps replaying | Under 23 h, watch it drain. After 23 h replays stop: look each charge up in the PSP by `reservation_id` or idempotency key (or in the settlement report), then complete the order, refund, or mark it failed. The unit stays held until then |
+
+**Stop new admissions** (`sale_paused`, waiting room holds everyone) when an oversell or double-charge check fails, Redis divergence repairs spike, Redis or the event's Postgres primary is down, the home region is lost, or reservation p99 stays above the SLO after the admission rate has been cut. Checkouts keep running in every case except losing Postgres or the region.
 
 **Communication:** status page within 5 minutes of declaring an incident, updates every 15 minutes, in-queue banner text via the CDN JSON (no deploy needed), and support macros ready for "charged but no ticket" (answer: automatic refund or completion within 10 minutes).
 
@@ -614,7 +634,7 @@ The foundational decision behind all of these, Redis as allocator with Postgres 
 |---|---|---|---|
 | **v0: stop the bleeding** (2–3 weeks; must land before the next drop) | <ul><li>Managed waiting room in front of the *existing* system, at a conservative fixed release rate</li><li>Partial unique index on live holds/orders (find and fix existing duplicates first)</li><li>Idempotency keys client→API and API→PSP</li><li>PSP call moved out of the DB transaction</li><li>PSP timeout = UNKNOWN + reconciler; PAYING holds never expire</li><li>PgBouncer + bounded pools + timeouts everywhere</li><li>Client backoff with jitter</li><li>Kill switches `sale_paused`, `extend_holds`</li></ul> | <ul><li>Replay the last drop's traffic shape (from logs) in staging at 1× and 1.5×</li><li>Chaos: PSP timeouts after charge, Postgres failover</li><li>Invariant checker must be green</li><li>Shadow-read the new constraints in prod first (log would-be violations) before enforcing</li><li><b>Canary:</b> turn the new checkout path on per event, starting with a small drop</li></ul> | Next drop: 0 oversells, 0 unreconciled charges; p99 < 2 s |
 | **v1: new reservation core** (6–8 weeks) | <ul><li>Redis allocator + Postgres ownership; sweeper; conservation</li><li>Outbox + Kafka; idempotent consumers</li><li>Per-class bulkheads, PSP breaker and token bucket</li><li>Autoscaling on leading signals with headroom nodes</li><li>Pre-warm automation from the drop calendar</li><li>SLO dashboards, burn-rate + drop-mode alerting, live reconciliation jobs</li><li>Admission controller (static targets first)</li></ul> | <ul><li>**Shadow traffic:** mirror production reserve requests to the new service against a *shadow copy* of inventory; compare decisions and latency with no user impact</li><li>**Canary by event:** per-event routing flag, 1% → 10% → 50% of small drops, automatic rollback on SLO burn</li><li>**Load test** at 1.5× expected peak with the chaos suite; **game day** before the first big drop on v1</li><li>Old path kept as fallback for one drop</li></ul> | <ul><li>Two big drops on v1 meeting SLOs</li><li>Reservation p99 < 500 ms</li><li>0 invariant violations</li></ul> |
-| **v2: multi-region, cells and optimization** (next quarter) | <ul><li>Drop cells (dedicated per hot event)</li><li>DR region with async replica + automated promotion runbook</li><li>Adaptive (AIMD) admission</li><li>Seat-map optimizations (section buckets)</li><li>Bot ML signals</li><li>Per-account limits as a first-class rule engine</li><li>Optional regional inventory split for global drops</li><li>Evaluate an in-house waiting room against vendor cost</li></ul> | <ul><li>Move events into cells one at a time, small drops first (canary by event)</li><li>Region-evacuation game day</li><li>DR promotion drill with timed RTO</li><li>2× peak spike test</li><li>Cost review</li></ul> | <ul><li>RTO ≤ 15 min demonstrated</li><li>99.95% for two consecutive quarters</li></ul> |
+| **v2: multi-region, cells and optimization** (next quarter) | <ul><li>Drop cells (dedicated per hot event)</li><li>DR region with async replica, lease-and-epoch fencing (§3.8) and an automated promotion runbook, rehearsed in a regional-failover game day</li><li>Adaptive (AIMD) admission</li><li>Seat-map optimizations (section buckets)</li><li>Bot ML signals</li><li>Per-account limits as a first-class rule engine</li><li>Optional regional inventory split for global drops</li><li>Evaluate an in-house waiting room against vendor cost</li></ul> | <ul><li>Move events into cells one at a time, small drops first (canary by event)</li><li>Region-evacuation game day</li><li>DR promotion drill with timed RTO</li><li>2× peak spike test</li><li>Cost review</li></ul> | <ul><li>RTO ≤ 15 min demonstrated</li><li>99.95% for two consecutive quarters</li></ul> |
 
 **Risks and mitigations:**
 
@@ -640,6 +660,7 @@ The foundational decision behind all of these, Redis as allocator with Postgres 
 | PSP client outcome classification, breaker/bulkhead/token bucket | [`internal/psp/client.go`](../internal/psp/client.go), [`internal/resilience/`](../internal/resilience/) |
 | Sweeper, reconciler, conservation, outbox relay, idempotent consumer | [`internal/worker/workers.go`](../internal/worker/workers.go) |
 | Priority-class load shedding, deadlines, kill switch, graceful drain | [`internal/api/server.go`](../internal/api/server.go), [`cmd/flashsale/main.go`](../cmd/flashsale/main.go) |
+| A connection pool per workload | `OpenPools` in [`internal/store/store.go`](../internal/store/store.go) |
 | Invariant checker (reconciliation queries) | [`cmd/flashsale/check.go`](../cmd/flashsale/check.go) |
 | PSP simulator with fault injection | [`cmd/mockpsp/main.go`](../cmd/mockpsp/main.go) |
 | Spike load generator with jittered retries and waiting-room cap | [`cmd/loadgen/main.go`](../cmd/loadgen/main.go) |
@@ -649,5 +670,5 @@ The foundational decision behind all of these, Redis as allocator with Postgres 
 - The waiting room itself (the load generator's admission cap stands in for it).
 - Authentication (an `X-User-ID` header stands in for the admission token).
 - Kafka (Redis Streams provides the same partitioned, at-least-once semantics locally).
-- Multi-region; PSP webhooks (the reconciler's replay covers the same failure).
+- Multi-region, including fencing a stale home region (designed in §3.8); PSP webhooks (the reconciler's replay covers the same failure).
 - Per-account limits and multi-unit orders.

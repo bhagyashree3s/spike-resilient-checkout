@@ -1,0 +1,64 @@
+# go vet ./... && go test -v ./... && go test -race ./...  (2-vCPU VM, stand-in drivers, Postgres 16 + Redis 7)
+?   	flashsale/cmd/flashsale	[no test files]
+?   	flashsale/cmd/loadgen	[no test files]
+?   	flashsale/cmd/mockpsp	[no test files]
+--- PASS: TestReserveRejectsBadIdempotencyKeys (0.00s)
+--- PASS: TestValidKey (0.00s)
+PASS
+ok  	flashsale/internal/api	0.004s
+?   	flashsale/internal/config	[no test files]
+--- PASS: TestDatabaseErrorIsNotReportedAsSoldOut (0.01s)
+--- PASS: TestUnknownInsertOutcomeKeepsUnitOffSale (2.67s)
+--- PASS: TestCheckoutKeepsItsConnectionsWhenReservationsSaturate (0.23s)
+--- PASS: TestIdempotencyKeyStandsForOneRequest (0.03s)
+--- PASS: TestUnavailableBucketIsSkipped (0.03s)
+--- PASS: TestPoolRebuildDuringASale (0.12s)
+--- PASS: TestNoReplayOutsidePSPIdempotencyWindow (0.01s)
+--- PASS: TestNoOversellUnderConcurrency (0.85s)
+--- PASS: TestHotSeatHasExactlyOneWinner (0.08s)
+--- PASS: TestRedisLostWritesCannotOversell (0.12s)
+--- PASS: TestLeakedUnitIsReturned (0.00s)
+--- PASS: TestReserveIsIdempotent (0.00s)
+--- PASS: TestHappyPathCreatesOrderAndOutbox (0.01s)
+--- PASS: TestConcurrentCheckoutClicksChargeOnce (0.02s)
+--- PASS: TestCrashAfterChargeIsCompletedByReconciler (0.01s)
+--- PASS: TestTimeoutKeepsUnitAndReconciles (2.02s)
+--- PASS: TestDeclineKeepsHoldThenRetrySucceeds (0.01s)
+--- PASS: TestPSPDownMeansNoChargeAndHoldKept (0.01s)
+--- PASS: TestExpiredHoldCannotBePaidAndUnitReturns (1.20s)
+--- PASS: TestOtherUsersCannotPayOrSeeAHold (0.00s)
+--- PASS: TestTicketsExactlyOnceDespiteRedelivery (2.34s)
+--- PASS: TestNotAttemptedChargesDoNotUseUpAttempts (0.03s)
+--- PASS: TestOpenBreakerStartsNoAttempt (0.01s)
+--- PASS: TestCrashedConsumersMessagesAreReclaimed (1.75s)
+PASS
+ok  	flashsale/internal/integration	11.624s
+?   	flashsale/internal/inventory	[no test files]
+?   	flashsale/internal/metrics	[no test files]
+?   	flashsale/internal/payment	[no test files]
+--- PASS: TestOutcomeClassification (0.40s)
+--- PASS: TestConnectionErrorIsUnknown (0.00s)
+--- PASS: TestBreakerOpensAndStopsCalling (0.00s)
+--- PASS: TestDeclinesDoNotTripBreaker (0.00s)
+PASS
+ok  	flashsale/internal/psp	0.410s
+?   	flashsale/internal/reservation	[no test files]
+--- PASS: TestBreakerTripsOnFailureRatio (0.00s)
+--- PASS: TestBreakerDoesNotTripOnSmallSample (0.00s)
+--- PASS: TestBreakerHalfOpenProbe (0.00s)
+--- PASS: TestBreakerFailedProbeReopens (0.00s)
+--- PASS: TestBreakerTripsFastAfterManySuccesses (0.00s)
+--- PASS: TestBreakerWindowForgetsOldFailures (0.00s)
+--- PASS: TestBulkheadFailsFast (0.00s)
+--- PASS: TestBackoffIsBounded (0.00s)
+PASS
+ok  	flashsale/internal/resilience	0.002s
+?   	flashsale/internal/store	[no test files]
+?   	flashsale/internal/worker	[no test files]
+?   	flashsale/migrations	[no test files]
+
+# race detector
+ok  	flashsale/internal/api	1.015s
+ok  	flashsale/internal/integration	13.186s
+ok  	flashsale/internal/psp	1.428s
+ok  	flashsale/internal/resilience	1.024s

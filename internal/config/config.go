@@ -11,7 +11,7 @@ import (
 type Config struct {
 	HTTPAddr    string
 	DatabaseURL string
-	DBMaxConns  int32
+	DBMaxConns  int32 // per-process total, split across workload pools (store.OpenPools)
 	RedisAddr   string
 	RedisPass   string
 	Buckets     int

@@ -24,6 +24,11 @@ var (
 	ErrHoldExpired      = errors.New("hold expired")
 	ErrTooManyAttempts  = errors.New("too many payment attempts")
 	ErrPSPUnavailable   = errors.New("payment provider unavailable; no attempt started")
+	// ErrHoldNotWritten wraps an InsertHold failure where the row certainly
+	// was not committed, so the unit can go straight back on sale. Any other
+	// InsertHold error means the outcome is unknown (the INSERT may have
+	// committed after the client gave up).
+	ErrHoldNotWritten = errors.New("hold not written")
 )
 
 type Store struct{ DB *pgxpool.Pool }
@@ -54,6 +59,46 @@ func Open(ctx context.Context, url string, maxConns int32) (*Store, error) {
 }
 
 func (s *Store) Close() { s.DB.Close() }
+
+// Pools gives each workload its own bounded connection pool. The HTTP
+// bulkheads limit how many requests of each class run at once, but on their
+// own they don't stop a flood of reservations (or status polls) from taking
+// every database connection while checkouts queue behind them.
+type Pools struct {
+	Reserve  *Store // reservation inserts and the replay lookup
+	Checkout *Store // checkout transactions and finalization
+	Read     *Store // status polls
+	Workers  *Store // sweeper, reconciler, conservation, outbox relay, consumers
+}
+
+// OpenPools splits a per-process budget of total connections: 40% reserve,
+// 30% checkout, 10% reads, 20% workers (at least 2 each). With the default
+// DB_MAX_CONNS=40 that is 16 / 12 / 4 / 8.
+func OpenPools(ctx context.Context, url string, total int32) (*Pools, error) {
+	share := func(f float64) int32 { return max(int32(float64(total)*f), 2) }
+	p := &Pools{}
+	targets := []struct {
+		dst   **Store
+		conns int32
+	}{{&p.Reserve, share(0.4)}, {&p.Checkout, share(0.3)}, {&p.Read, share(0.1)}, {&p.Workers, share(0.2)}}
+	for _, t := range targets {
+		st, err := Open(ctx, url, t.conns)
+		if err != nil {
+			p.Close()
+			return nil, err
+		}
+		*t.dst = st
+	}
+	return p, nil
+}
+
+func (p *Pools) Close() {
+	for _, st := range []*Store{p.Reserve, p.Checkout, p.Read, p.Workers} {
+		if st != nil {
+			st.Close()
+		}
+	}
+}
 
 // ---------------------------------------------------------------- events
 
@@ -111,16 +156,36 @@ type Reservation struct {
 
 // InsertHold records a hold. The partial unique index makes this the moment a
 // unit is actually owned; Redis only proposed the unit.
+//
+// Errors fall into three groups, because the caller must treat them
+// differently:
+//   - ErrUnitTaken / ErrDuplicateRequest: Postgres refused the row.
+//   - wrapping ErrHoldNotWritten: the row certainly wasn't committed (no
+//     connection could be had, nothing was sent, or the server rejected it).
+//   - anything else: unknown. The INSERT may have committed even though the
+//     client timed out or lost the connection.
+//
+// The connection is checked out explicitly so that waiting for a free one (the
+// common failure when the pool is saturated) is never mistaken for an
+// ambiguous commit.
 func (s *Store) InsertHold(ctx context.Context, eventID string, unitID int, userID, requestKey string, ttl time.Duration) (Reservation, error) {
 	r := Reservation{EventID: eventID, UnitID: unitID, UserID: userID, Status: "HELD"}
-	err := s.DB.QueryRow(ctx, `
+	conn, err := s.DB.Acquire(ctx)
+	if err != nil {
+		return r, fmt.Errorf("%w: %w", ErrHoldNotWritten, err)
+	}
+	defer conn.Release()
+	err = conn.QueryRow(ctx, `
 		INSERT INTO reservations (event_id, unit_id, user_id, request_key, status, expires_at)
 		VALUES ($1, $2, $3, $4, 'HELD', now() + make_interval(secs => $5))
 		RETURNING id::text, expires_at`,
 		eventID, unitID, userID, requestKey, ttl.Seconds()).Scan(&r.ID, &r.ExpiresAt)
-	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+	if err == nil {
+		return r, nil
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		if pgErr.Code == "23505" {
 			switch pgErr.ConstraintName {
 			case "reservations_one_active_per_unit":
 				return r, ErrUnitTaken
@@ -128,9 +193,14 @@ func (s *Store) InsertHold(ctx context.Context, eventID string, unitID int, user
 				return r, ErrDuplicateRequest
 			}
 		}
-		return r, err
+		// The server answered with an error: a single-statement INSERT is
+		// rolled back, so nothing was written.
+		return r, fmt.Errorf("%w: %w", ErrHoldNotWritten, err)
 	}
-	return r, nil
+	if pgconn.SafeToRetry(err) { // failed before anything reached the server
+		return r, fmt.Errorf("%w: %w", ErrHoldNotWritten, err)
+	}
+	return r, err
 }
 
 const reservationSelect = `
@@ -195,6 +265,19 @@ func (s *Store) ExpireHolds(ctx context.Context, limit int) ([]UnitRef, error) {
 		var u UnitRef
 		return u, row.Scan(&u.EventID, &u.UnitID)
 	})
+}
+
+// LastReservationAt is when the event's most recent hold was created (zero if
+// none). Used to refuse destructive inventory operations while a sale is live.
+func (s *Store) LastReservationAt(ctx context.Context, eventID string) (time.Time, error) {
+	var secs float64
+	err := s.DB.QueryRow(ctx, `
+		SELECT coalesce(extract(epoch FROM max(created_at)), 0)::float8
+		FROM reservations WHERE event_id = $1`, eventID).Scan(&secs)
+	if err != nil || secs == 0 {
+		return time.Time{}, err
+	}
+	return time.UnixMicro(int64(secs * 1e6)), nil
 }
 
 // ActiveUnits returns units held, being paid for or sold.

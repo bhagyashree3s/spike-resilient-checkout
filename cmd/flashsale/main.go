@@ -56,7 +56,7 @@ func main() {
 	case "serve":
 		err = serve(ctx, cfg, args, log)
 	case "rebuild-pool":
-		err = rebuildPool(ctx, cfg, args)
+		err = rebuildPool(ctx, cfg, args, log)
 	case "check":
 		os.Exit(check(ctx, cfg, args))
 	default:
@@ -128,50 +128,71 @@ func seed(ctx context.Context, cfg config.Config, args []string, log *slog.Logge
 	if existing, err := st.GetEvent(ctx, *id); err == nil && existing.TotalUnits != *units {
 		return fmt.Errorf("event %s exists with %d units; use a new event id", *id, existing.TotalUnits)
 	}
-	if err := st.UpsertEvent(ctx, store.Event{ID: *id, Name: *name, TotalUnits: *units, PriceMinor: *price, Currency: *currency, HoldTTL: *ttl}); err != nil {
+	ev := store.Event{ID: *id, Name: *name, TotalUnits: *units, PriceMinor: *price, Currency: *currency, HoldTTL: *ttl}
+	if err := st.UpsertEvent(ctx, ev); err != nil {
 		return err
 	}
-	if err := loadPool(ctx, cfg, st, *id); err != nil {
+	rdb := openRedis(cfg)
+	defer rdb.Close()
+	if err := loadPool(ctx, st, inventory.New(rdb, cfg.Buckets, 0), ev, resetQuiet); err != nil {
 		return err
 	}
 	log.Info("seeded", "event", *id, "units", *units, "hold_ttl", ttl.String())
 	return nil
 }
 
-func rebuildPool(ctx context.Context, cfg config.Config, args []string) error {
+// resetQuiet is how long an event must have had no new reservations before
+// its pool may be wiped and reloaded.
+const resetQuiet = 2 * time.Minute
+
+// rebuildPool makes Redis agree with Postgres. By default it repairs online
+// (one conservation pass: safe during a live sale, and enough to refill a
+// Redis that lost its data). -reset wipes and reloads the pool instead; it is
+// refused if the event had reservations in the last 2 minutes, unless -force
+// is given after pausing the sale.
+func rebuildPool(ctx context.Context, cfg config.Config, args []string, log *slog.Logger) error {
 	fs := flag.NewFlagSet("rebuild-pool", flag.ExitOnError)
 	id := fs.String("event", "drop-1", "event id")
+	reset := fs.Bool("reset", false, "wipe and reload the pool instead of repairing it online")
+	force := fs.Bool("force", false, "with -reset: skip the recent-reservations check (pause the sale first)")
 	_ = fs.Parse(args)
 	st, err := store.Open(ctx, cfg.DatabaseURL, 4)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
-	return loadPool(ctx, cfg, st, *id)
-}
-
-// loadPool sets Redis' free units to (all units) - (units Postgres says are owned).
-func loadPool(ctx context.Context, cfg config.Config, st *store.Store, eventID string) error {
-	ev, err := st.GetEvent(ctx, eventID)
+	ev, err := st.GetEvent(ctx, *id)
 	if err != nil {
 		return err
-	}
-	active, err := st.ActiveUnits(ctx, eventID)
-	if err != nil {
-		return err
-	}
-	free := make([]int, 0, ev.TotalUnits)
-	for u := 1; u <= ev.TotalUnits; u++ {
-		if !active[u] {
-			free = append(free, u)
-		}
 	}
 	rdb := openRedis(cfg)
 	defer rdb.Close()
-	if err := inventory.New(rdb, cfg.Buckets, 0).Load(ctx, eventID, free); err != nil {
+	pool := inventory.New(rdb, cfg.Buckets, 0)
+	if !*reset {
+		if err := worker.Conserve(ctx, st, pool, ev, log); err != nil {
+			return err
+		}
+		n, err := pool.Available(ctx, ev.ID)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("pool for %s repaired online: %d free\n", ev.ID, n)
+		return nil
+	}
+	quiet := resetQuiet
+	if *force {
+		quiet = 0
+	}
+	return loadPool(ctx, st, pool, ev, quiet)
+}
+
+// loadPool sets Redis' free units to (all units) - (units Postgres says are owned).
+func loadPool(ctx context.Context, st *store.Store, pool *inventory.Pool, ev store.Event, quiet time.Duration) error {
+	free, owned, err := worker.ResetPool(ctx, st, pool, ev, quiet)
+	if err != nil {
 		return err
 	}
-	fmt.Printf("pool for %s: %d free, %d owned in Postgres\n", eventID, len(free), len(active))
+	fmt.Printf("pool for %s: %d free, %d owned in Postgres\n", ev.ID, free, owned)
 	return nil
 }
 
@@ -181,11 +202,13 @@ func serve(ctx context.Context, cfg config.Config, args []string, log *slog.Logg
 	runWorkers := fs.Bool("workers", true, "run sweeper, reconciler, outbox relay and ticket consumer")
 	_ = fs.Parse(args)
 
-	st, err := store.Open(ctx, cfg.DatabaseURL, cfg.DBMaxConns)
+	// One connection pool per workload (store.OpenPools), so reservations or
+	// reconciler replays can't take the connections checkouts need.
+	pools, err := store.OpenPools(ctx, cfg.DatabaseURL, cfg.DBMaxConns)
 	if err != nil {
 		return err
 	}
-	defer st.Close()
+	defer pools.Close()
 	rdb := openRedis(cfg)
 	defer rdb.Close()
 
@@ -199,17 +222,20 @@ func serve(ctx context.Context, cfg config.Config, args []string, log *slog.Logg
 		metrics.BreakerState.Set(float64(s))
 		log.Warn("psp breaker state changed", "state", s.String())
 	})
-	resSvc := reservation.New(st, pool, log)
-	paySvc := payment.New(st, pspClient, payment.Config{
-		DeclineGrace: cfg.DeclineGrace, MaxAttempts: 5, ChaosCrashAfterCharge: cfg.ChaosCrashAfterCharge,
-	}, log)
+	payCfg := payment.Config{DeclineGrace: cfg.DeclineGrace, MaxAttempts: 5, ChaosCrashAfterCharge: cfg.ChaosCrashAfterCharge}
+	resSvc := reservation.New(pools.Reserve, pool, log)
+	paySvc := payment.New(pools.Checkout, pspClient, payCfg, log)
 
 	if *runWorkers {
-		go (&worker.Sweeper{Store: st, Pool: pool, Interval: cfg.SweepInterval, Log: log}).Run(ctx)
-		go (&worker.Reconciler{Store: st, Pool: pool, Payments: paySvc, Interval: cfg.ReconcileInterval,
+		// The reconciler's replays use the workers' pool; they share the PSP
+		// client, so the breaker, bulkhead and rate limit still apply jointly.
+		workerPay := payment.New(pools.Workers, pspClient, payCfg, log)
+		wst := pools.Workers
+		go (&worker.Sweeper{Store: wst, Pool: pool, Interval: cfg.SweepInterval, Log: log}).Run(ctx)
+		go (&worker.Reconciler{Store: wst, Pool: pool, Payments: workerPay, Interval: cfg.ReconcileInterval,
 			UnknownAfter: cfg.UnknownAfter, StuckAfter: cfg.StuckAfter, ConserveEvery: 5 * time.Second, Log: log}).Run(ctx)
-		go (&worker.OutboxRelay{Store: st, RDB: rdb, Interval: 200 * time.Millisecond, Log: log}).Run(ctx)
-		go (&worker.Tickets{Store: st, RDB: rdb, Name: cfg.WorkerName, Log: log, ChaosSkipAck: cfg.ChaosSkipAck}).Run(ctx)
+		go (&worker.OutboxRelay{Store: wst, RDB: rdb, Interval: 200 * time.Millisecond, Log: log}).Run(ctx)
+		go (&worker.Tickets{Store: wst, RDB: rdb, Name: cfg.WorkerName, Log: log, ChaosSkipAck: cfg.ChaosSkipAck}).Run(ctx)
 		log.Info("workers started")
 	}
 	if !*runAPI {
@@ -225,14 +251,14 @@ func serve(ctx context.Context, cfg config.Config, args []string, log *slog.Logg
 		// Ready = can serve checkouts, which need Postgres only. If Redis is
 		// down, reservations fail fast (503) but holders can still pay, so
 		// the pod must stay in the load balancer.
-		if err := st.DB.Ping(ctx); err != nil {
+		if err := pools.Checkout.DB.Ping(ctx); err != nil {
 			return fmt.Errorf("postgres: %w", err)
 		}
 		return nil
 	}
 	srv := &http.Server{
 		Addr: cfg.HTTPAddr,
-		Handler: api.New(resSvc, paySvc, st, api.Limits{Checkout: cfg.ShedCheckout, Reserve: cfg.ShedReserve, Read: cfg.ShedRead},
+		Handler: api.New(resSvc, paySvc, pools.Read, api.Limits{Checkout: cfg.ShedCheckout, Reserve: cfg.ShedReserve, Read: cfg.ShedRead},
 			ready, cfg.AdminToken, log).Handler(),
 		ReadHeaderTimeout: 2 * time.Second,
 		IdleTimeout:       60 * time.Second,

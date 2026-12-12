@@ -228,7 +228,7 @@ var (
 	Shed = NewCounter("flashsale_load_shed_total",
 		"Requests rejected by load shedding, by priority class.", "class")
 	Reservations = NewCounter("flashsale_reservations_total",
-		"Reservation attempts by outcome (held, sold_out, unit_taken, replay, error).", "outcome")
+		"Reservation attempts by outcome (held, sold_out, unit_taken, replay, key_reused, error, unknown_outcome).", "outcome")
 	RedisDBDivergence = NewCounter("flashsale_inventory_divergence_total",
 		"Redis handed out a unit Postgres already had as active (e.g. writes lost in a Redis failover). Caught by the unique index; should be ~0.")
 	Checkouts = NewCounter("flashsale_checkouts_total",

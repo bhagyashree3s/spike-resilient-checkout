@@ -112,8 +112,12 @@ func (s *Server) reserve(w http.ResponseWriter, r *http.Request) {
 	}
 	user := r.Header.Get("X-User-ID") // in production: subject of the verified admission token
 	key := r.Header.Get("Idempotency-Key")
-	if user == "" || key == "" || len(key) > 128 {
+	if user == "" || key == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "X-User-ID and Idempotency-Key headers are required"})
+		return
+	}
+	if !validKey(key) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Idempotency-Key must be 1-128 visible ASCII characters"})
 		return
 	}
 	var body struct {
@@ -135,6 +139,8 @@ func (s *Server) reserve(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "sold_out"})
 	case errors.Is(err, reservation.ErrUnitTaken):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "unit_taken"})
+	case errors.Is(err, reservation.ErrKeyReused):
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "idempotency_key_reused"})
 	case errors.Is(err, reservation.ErrUnknownUnit):
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown_unit"})
 	case errors.Is(err, reservation.ErrUnknownEvent):
@@ -250,6 +256,20 @@ func (s *Server) putFlags(w http.ResponseWriter, r *http.Request) {
 	s.salePaused.Store(f.SalePaused)
 	s.log.Warn("flags changed", "sale_paused", f.SalePaused)
 	writeJSON(w, http.StatusOK, f)
+}
+
+// validKey accepts 1-128 visible ASCII characters (a UUID, or any opaque
+// token). The key's scope is (event, user, key); see reservation.Service.
+func validKey(k string) bool {
+	if len(k) == 0 || len(k) > 128 {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		if k[i] < 0x21 || k[i] > 0x7e {
+			return false
+		}
+	}
+	return true
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

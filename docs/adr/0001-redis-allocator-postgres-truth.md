@@ -33,7 +33,7 @@ A single hot item has 50K units and may see 10–20K reservation attempts per se
 **Positive**
 - A double sale is impossible at the storage layer, whatever Redis does. In the load tests Redis was made to "lose" 200 sold units. On a saturated VM it offered already-owned units 215 times (lost writes plus ambiguous commits), and Postgres refused every one. On a MacBook Air, conservation removed all 200 within a second, before any buyer was offered one.
 - Postgres writes scale with inventory (about one insert per unit sold, plus resales) and never contend on the same row.
-- Redis can be rebuilt from Postgres in seconds (`flashsale rebuild-pool`).
+- Redis can be rebuilt from Postgres without pausing sales: `flashsale rebuild-pool` runs a conservation pass. The wipe-and-reload variant is refused while the event has recent reservations.
 
 **Negative**
 - Two systems to keep in agreement, and a repair job to operate and monitor (`flashsale_inventory_divergence_total`, `flashsale_inventory_repairs_total`).

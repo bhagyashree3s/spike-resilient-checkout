@@ -16,6 +16,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash/fnv"
 	"log/slog"
 	"math/rand/v2"
@@ -225,6 +226,44 @@ func Conserve(ctx context.Context, st *store.Store, pool *inventory.Pool, ev sto
 		log.Warn("inventory repaired", "event", ev.ID, "removed_from_pool", doubleListed, "returned_to_pool", leaked)
 	}
 	return nil
+}
+
+// ErrSaleActive is returned when a destructive pool reset is refused because
+// the event had reservations recently.
+var ErrSaleActive = errors.New("event had reservations recently; refusing to reset its pool (repair it online with conservation instead)")
+
+// ResetPool replaces the event's Redis pool with (all units) − (units owned in
+// Postgres). It wipes in-flight markers, so a unit on its way into Postgres
+// could be listed as free. Postgres' unique index would still refuse the
+// double sale, but resetting a live event is never the right tool.
+// It refuses if the event had a reservation within the last quiet (pass 0 only
+// after pausing the sale and letting in-flight requests finish). For a live
+// event, or to rebuild a Redis that lost its data, use Conserve: it only
+// touches units whose state it has confirmed, so it is safe during a sale.
+func ResetPool(ctx context.Context, st *store.Store, pool *inventory.Pool, ev store.Event, quiet time.Duration) (free, owned int, err error) {
+	if quiet > 0 {
+		last, err := st.LastReservationAt(ctx, ev.ID)
+		if err != nil {
+			return 0, 0, err
+		}
+		if !last.IsZero() && time.Since(last) < quiet {
+			return 0, 0, fmt.Errorf("%w: last reservation %s ago", ErrSaleActive, time.Since(last).Round(time.Second))
+		}
+	}
+	active, err := st.ActiveUnits(ctx, ev.ID)
+	if err != nil {
+		return 0, 0, err
+	}
+	units := make([]int, 0, ev.TotalUnits)
+	for u := 1; u <= ev.TotalUnits; u++ {
+		if !active[u] {
+			units = append(units, u)
+		}
+	}
+	if err := pool.Load(ctx, ev.ID, units); err != nil {
+		return 0, 0, err
+	}
+	return len(units), len(active), nil
 }
 
 // -------------------------------------------------------------- outbox relay

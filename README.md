@@ -20,6 +20,8 @@ Tested with 150,000 simulated buyers for 50,000 units, with faults injected mid-
 
 These numbers come from a MacBook Air (Apple silicon, 10 cores) running the real `pgx` and `go-redis` drivers against Postgres 16 and Redis. A run on a saturated 2-vCPU VM shows behaviour past saturation: reservation p99 712 ms, with load shed instead of queued. Details, including the bugs the tests found and how they were fixed: [`docs/load-test-results.md`](docs/load-test-results.md).
 
+That run was about 2,400 req/s on one laptop. It tests correctness and recovery under contention, not 500K req/s or 10M queued users: see [what the tests show and what they don't](docs/load-test-results.md#what-these-tests-show-and-what-they-dont).
+
 ## Where to start reading
 
 1. **[`docs/proposal.md`](docs/proposal.md)**: the strategy and architecture, following the brief's sections 1–6 (problem and goals, architecture, scalability and fault tolerance, load testing and observability, trade-offs, execution plan).
@@ -41,7 +43,7 @@ These numbers come from a MacBook Air (Apple silicon, 10 cores) running the real
 | **Buy** the edge (CDN, WAF, bots, waiting room) and managed data stores; **build** inventory, payments and reconciliation. | [ADR-0006](docs/adr/0006-build-vs-buy.md) |
 
 Also in the proposal:
-- Per-class bulkheads (checkout > reserve > reads), deadlines on every hop, a PSP circuit breaker and token bucket, and retries at exactly one layer with full jitter.
+- Per-class bulkheads (checkout > reserve > reads) with a database pool per workload, deadlines on every hop, a PSP circuit breaker and token bucket, and retries at exactly one layer with full jitter.
 - A transactional outbox → Kafka keyed by reservation id (one per order, not item id), with idempotent consumers.
 - Live reconciliation jobs for oversell, double charges and stuck reservations.
 - A drop-day runbook and a v0 → v1 → v2 rollout validated with shadow traffic, canaries and load tests.
@@ -72,7 +74,7 @@ internal/
   worker/           sweeper, reconciler, inventory conservation, outbox relay, ticket consumer
   api/              HTTP API, priority-class load shedding, deadlines, kill switch
   metrics/          Prometheus-format metrics (flashsale_*)
-  integration/      integration tests against real Postgres + Redis (17 scenarios)
+  integration/      integration tests against real Postgres + Redis (24 scenarios)
 migrations/         schema: the constraints are the correctness guarantees
 scripts/            end-to-end spike test, chaos scripts (PSP outage, Redis lost writes)
 loadtest/           k6 spike script (for distributed runs)
@@ -92,7 +94,7 @@ make up                     # Postgres, Redis, mock PSP, migrations, service on 
 ./scripts/spike-test.sh     # 50K units, 150K buyers, PSP faults + chaos, then the invariant check
 ```
 
-Integration tests (concurrency, hot seat, Redis lost writes, crash after charge, PSP timeout, duplicate clicks, redelivered messages) need Postgres and Redis:
+Integration tests (concurrency, hot seat, Redis lost writes, an INSERT that commits after a timeout, database errors, exhausted pools, crash after charge, PSP timeout, duplicate clicks, redelivered messages) need Postgres and Redis:
 
 ```bash
 make up
@@ -122,7 +124,7 @@ bin/flashsale check -event demo
 
 | Endpoint | Purpose | Responses |
 |---|---|---|
-| `POST /v1/events/{event}/reservations` | Hold one unit (body `{"unit_id": n}` for a specific seat) | 201 held · 200 replay · 409 `sold_out` / `unit_taken` · 503 + `Retry-After` |
+| `POST /v1/events/{event}/reservations` | Hold one unit (body `{"unit_id": n}` for a specific seat) | 201 held · 200 replay · 400 bad `Idempotency-Key` (1–128 visible ASCII) · 409 `sold_out` / `unit_taken` · 422 key already used for another seat · 503 + `Retry-After` |
 | `POST /v1/reservations/{id}/checkout` | Pay for a hold | 200 `CONFIRMED` · 202 `PROCESSING` · 402 declined · 409 `too_many_payment_attempts` · 410 expired · 503 PSP unavailable |
 | `GET /v1/reservations/{id}` | Status (poll while `PROCESSING`) | 200 · 404 |
 | `GET /v1/events/{event}/availability` | Cached count (`Cache-Control: max-age=1`) | 200 |
@@ -138,6 +140,6 @@ Built to prove the parts where correctness lives. The following are deliberately
 - **Waiting room:** the load generator's admission cap stands in for it.
 - **Authentication:** an `X-User-ID` header stands in for the admission token.
 - **Kafka:** Redis Streams with 8 partitions, giving similar at-least-once, per-partition-ordered, consumer-group semantics.
-- **Regions:** single region.
+- **Regions:** single region. Fencing a stale home region is designed ([proposal §3.8](docs/proposal.md#38-multi-az--multi-region-replication-rporto)), not built.
 - **PSP webhooks:** not implemented; the reconciler's replay covers the same failure.
 - **Orders:** one unit per reservation; per-account limits aren't implemented.

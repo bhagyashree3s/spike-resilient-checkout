@@ -1,9 +1,10 @@
 // Package reservation turns "I want a ticket" into a durable hold.
 //
 // The hot path is two calls: one Redis Lua script (pick a free unit) and one
-// Postgres INSERT (own it). Sold-out requests stop at Redis and never touch
-// Postgres, so database writes scale with inventory (50K units), not with
-// traffic (500K req/s).
+// Postgres INSERT (own it). Sold-out requests never write to Postgres, so
+// database writes scale with inventory (50K units), not with traffic. They do
+// cost one indexed read, to recognise a retry whose first response was lost;
+// the sold-out flag at the edge stops most of that traffic before it gets here.
 package reservation
 
 import (
@@ -24,6 +25,9 @@ var (
 	ErrUnknownUnit  = errors.New("no such unit")
 	ErrUnknownEvent = errors.New("no such event")
 	ErrContention   = errors.New("inventory contention, retry")
+	// ErrKeyReused means the Idempotency-Key was already used by this user for
+	// this event to ask for a different seat: a client bug, not a retry.
+	ErrKeyReused = errors.New("idempotency key already used for a different request")
 )
 
 type Service struct {
@@ -89,9 +93,15 @@ func (s *Service) Reserve(ctx context.Context, eventID, userID, requestKey strin
 		if !got {
 			// Nothing free, but this might be a retry of a request that already
 			// succeeded (the response was lost). Check before saying sold out.
-			if prev, err := s.store.GetByRequestKey(ctx, eventID, userID, requestKey); err == nil {
-				metrics.Reservations.Inc("replay")
-				return prev, true, nil
+			// If the check itself fails we don't know the answer, so we say so
+			// (503, retry with the same key) rather than claim sold out.
+			prev, err := s.store.GetByRequestKey(ctx, eventID, userID, requestKey)
+			if err == nil {
+				return s.replay(prev, unitID)
+			}
+			if !errors.Is(err, store.ErrNotFound) {
+				metrics.Reservations.Inc("error")
+				return r, false, err
 			}
 			if unitID > 0 {
 				metrics.Reservations.Inc("unit_taken")
@@ -109,11 +119,15 @@ func (s *Service) Reserve(ctx context.Context, eventID, userID, requestKey strin
 			return r, false, nil
 
 		case errors.Is(err, store.ErrDuplicateRequest):
-			// A retry raced the original. Give the unit back, return the original.
+			// A retry (or a racing duplicate) of a request that already holds a
+			// unit. Give this unit back and return the original.
 			_ = s.pool.Release(context.WithoutCancel(ctx), eventID, unit)
 			prev, err := s.store.GetByRequestKey(ctx, eventID, userID, requestKey)
-			metrics.Reservations.Inc("replay")
-			return prev, true, err
+			if err != nil {
+				metrics.Reservations.Inc("error")
+				return r, false, err
+			}
+			return s.replay(prev, unitID)
 
 		case errors.Is(err, store.ErrUnitTaken):
 			// Redis offered a unit Postgres says is already owned: Redis lost a
@@ -128,18 +142,44 @@ func (s *Service) Reserve(ctx context.Context, eventID, userID, requestKey strin
 			}
 			continue
 
-		default:
-			// Insert failed (timeout, connection error). Put the unit back. If
-			// the insert actually committed, the unit is now both free in Redis
-			// and owned in Postgres; the unique index rejects the next taker and
-			// the conservation check removes it from Redis.
+		case errors.Is(err, store.ErrHoldNotWritten):
+			// Certainly not committed (no connection, nothing sent, or the
+			// server refused it): the unit goes straight back on sale.
 			_ = s.pool.Release(context.WithoutCancel(ctx), eventID, unit)
 			metrics.Reservations.Inc("error")
+			return r, false, err
+
+		default:
+			// Outcome unknown: the INSERT may have committed after we gave up
+			// (deadline hit, connection lost mid-call). Putting the unit back on
+			// sale now could offer an owned unit to someone else, so it stays
+			// quarantined: it keeps its in-flight marker, and once that expires
+			// (30 s) conservation asks Postgres and returns the unit only if
+			// nobody owns it. Postgres' statement_timeout (5 s) is far shorter,
+			// so by then the INSERT has finished one way or the other. The
+			// client retries with the same key and gets the original hold if
+			// the INSERT did commit.
+			metrics.Reservations.Inc("unknown_outcome")
+			s.log.Warn("hold insert outcome unknown; unit quarantined until conservation checks it",
+				"event", eventID, "unit", unit, "err", err)
 			return r, false, err
 		}
 	}
 	metrics.Reservations.Inc("error")
 	return r, false, ErrContention
+}
+
+// replay returns the hold that an earlier request with the same key created.
+// A key stands for one request, so asking for a different seat with it is
+// refused. (Event and user are part of the key's scope. The requested seat
+// isn't stored, so a retry that drops the seat gets the original hold back.)
+func (s *Service) replay(prev store.Reservation, unitID int) (store.Reservation, bool, error) {
+	if unitID > 0 && prev.UnitID != unitID {
+		metrics.Reservations.Inc("key_reused")
+		return store.Reservation{}, false, ErrKeyReused
+	}
+	metrics.Reservations.Inc("replay")
+	return prev, true, nil
 }
 
 func (s *Service) allocate(ctx context.Context, eventID string, unitID int) (int, bool, error) {

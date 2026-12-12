@@ -595,7 +595,7 @@ In production these run continuously as reconciliation jobs. In the prototype, t
 |---|---|---|
 | Reservation p99 > 500 ms or 5xx rising | **Lower the admission rate** (admission controller override) | Check saturation: DB pool wait, Redis CPU, bulkhead full. Scale the hot tier (`kubectl patch hpa … minReplicas`) |
 | PSP errors / breaker flapping | **`extend_holds`** flag (+10 min for every PAYING/HELD), so nobody loses their seat to our dependency | Switch to the secondary PSP if contracted; banner: "Payments are slow — your seats are held" |
-| Oversell alarm or divergence spike | **`sale_paused`** (stops new reservations; checkouts continue) | Run conservation / `rebuild-pool`, verify invariants, resume |
+| Oversell alarm or divergence spike | **`sale_paused`** kill switch (stops new reservations; checkouts continue) | Run conservation / `rebuild-pool`, verify invariants, resume |
 | Redis down | `sale_paused` | Restore cluster, `rebuild-pool` (online repair from Postgres), resume (or switch to the Postgres allocator at a lower admission rate) |
 | Postgres failover | Let it complete (~30–60 s); admission auto-backs off on errors | Post-failover invariant check before raising admission again |
 | Bot surge (bot score drift, one ASN dominating) | Tighten WAF rules; challenge everyone; raise account requirements | Void suspicious holds before they're paid |

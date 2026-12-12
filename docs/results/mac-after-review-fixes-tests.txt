@@ -1,0 +1,35 @@
+# make test && make test-race on the MacBook Air, real drivers (pgx v5.7.2, go-redis v9.7.0),
+# Postgres 16 and Redis via Homebrew, after the review fixes. 12 Dec 2026.
+go vet ./...
+go test ./...
+?       flashsale/cmd/flashsale [no test files]
+?       flashsale/cmd/loadgen   [no test files]
+?       flashsale/cmd/mockpsp   [no test files]
+ok      flashsale/internal/api  0.585s
+?       flashsale/internal/config       [no test files]
+ok      flashsale/internal/integration  11.940s
+?       flashsale/internal/inventory    [no test files]
+?       flashsale/internal/metrics      [no test files]
+?       flashsale/internal/payment      [no test files]
+ok      flashsale/internal/psp  2.385s
+?       flashsale/internal/reservation  [no test files]
+ok      flashsale/internal/resilience   1.529s
+?       flashsale/internal/store        [no test files]
+?       flashsale/internal/worker       [no test files]
+?       flashsale/migrations    [no test files]
+go test -race ./...
+?       flashsale/cmd/flashsale [no test files]
+?       flashsale/cmd/loadgen   [no test files]
+?       flashsale/cmd/mockpsp   [no test files]
+ok      flashsale/internal/api  1.523s
+?       flashsale/internal/config       [no test files]
+ok      flashsale/internal/integration  12.834s
+?       flashsale/internal/inventory    [no test files]
+?       flashsale/internal/metrics      [no test files]
+?       flashsale/internal/payment      [no test files]
+ok      flashsale/internal/psp  2.951s
+?       flashsale/internal/reservation  [no test files]
+ok      flashsale/internal/resilience   3.018s
+?       flashsale/internal/store        [no test files]
+?       flashsale/internal/worker       [no test files]
+?       flashsale/migrations    [no test files]

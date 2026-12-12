@@ -160,7 +160,7 @@ A code review after the runs above led to these changes, each with a test:
 - `rebuild-pool` repairs online by default. Wiping and reloading the pool is refused while the event has recent reservations.
 - Each workload has its own database pool: 40 connections per process, split 16 / 12 / 4 / 8.
 
-The Mac numbers above come from the code before these changes. Afterwards, the unit, integration (24 scenarios) and race-detector tests passed, and a scaled-down spike with the same faults on the VM (4,000 units, 12,000 buyers) passed all 14 invariants ([output](results/vm-after-review-fixes/)).
+The Mac numbers above come from the code before these changes. Afterwards, the unit, integration (24 scenarios) and race-detector tests passed on the Mac with the real drivers ([output](results/mac-after-review-fixes-tests.txt)) and on the VM. A scaled-down spike with the same faults on the VM (4,000 units, 12,000 buyers) passed all 14 invariants ([output](results/vm-after-review-fixes/)).
 
 ## Findings to carry into the design
 

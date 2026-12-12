@@ -1,0 +1,2 @@
+chaos: PSP outage for 10s (until 00:15:49)
+chaos: put 200 owned units back into Redis free sets (simulated lost writes)

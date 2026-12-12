@@ -1,0 +1,116 @@
+// High-level design: spike-resilient flash sale platform.
+// Render: dot -Tpng -Gdpi=150 docs/diagrams/hld.dot -o docs/diagrams/hld.png
+//         dot -Tsvg docs/diagrams/hld.dot -o docs/diagrams/hld.svg
+digraph HLD {
+    graph [rankdir=TB, fontname="Helvetica", fontsize=11, nodesep=0.35, ranksep=0.55,
+           newrank=true, compound=true, splines=spline, pad=0.3, bgcolor="white"];
+    node  [shape=box, style="rounded,filled", fillcolor="#ffffff", color="#444444",
+           fontname="Helvetica", fontsize=10, margin="0.15,0.07"];
+    edge  [fontname="Helvetica", fontsize=9, color="#555555", arrowsize=0.7];
+
+    clients [label=<<b>Clients</b> (web / app SDK)<br/>exp. backoff + full jitter · Idempotency-Key · obeys Retry-After>,
+             fillcolor="#f2f2f2"];
+
+    subgraph cluster_edge {
+        label=<<b>EDGE</b> · global CDN PoPs · keeps working if a region is lost>;
+        style="rounded,filled"; fillcolor="#eef4ff"; color="#3b6fd8"; fontcolor="#1d3f87";
+        cdn [label=<<b>CDN</b><br/>catalog, assets<br/>availability JSON (1 s TTL)<br/>origin shield · request coalescing>];
+        waf [label=<<b>WAF + bot management</b><br/>challenge on queue entry<br/>limits per IP / ASN / account>];
+        wr  [label=<<b>Virtual waiting room</b><br/>signed tickets · lottery at T0<br/>release by moving a watermark>];
+    }
+
+    subgraph cluster_region {
+        label=<<b>HOME REGION OF THE EVENT</b> · everything below spread over 3 AZs>;
+        style="rounded,filled"; fillcolor="#fbfbfb"; color="#888888";
+
+        subgraph cluster_cell {
+            label=<<b>DROP CELL</b> · dedicated capacity for a hot event (bulkhead: a mega-drop can't starve normal checkout)>;
+            style="rounded,dashed,filled"; fillcolor="#f8f5ff"; color="#7a4fd8"; fontcolor="#4b2a9e";
+
+            gw [label=<<b>API gateway</b><br/>verify admission token · per-account limits<br/>sets priority class · routes by event>];
+            ac [label=<<b>Admission controller</b><br/>reads units left (Redis), p99, error rate<br/>sets the waiting-room release rate>];
+
+            subgraph cluster_svc {
+                label=<stateless Go services · pre-warmed for scheduled drops · autoscale on RPS / in-flight, not CPU>;
+                style="rounded"; color="#aaaaaa"; fontcolor="#555555";
+                rs [label=<<b>Reservation service</b><br/>per-class bulkheads<br/>400 ms deadline>];
+                ps [label=<<b>Payment service</b><br/>bulkhead · circuit breaker<br/>token bucket · 3 s PSP timeout>];
+                wk [label=<<b>Workers</b><br/>hold sweeper · payment reconciler<br/>inventory conservation · refunds>];
+            }
+
+            subgraph cluster_state {
+                label=<state · replicated across AZs>;
+                style="rounded"; color="#c98a00"; fontcolor="#8a5f00";
+                redis [shape=cylinder, fillcolor="#fff7e6", color="#c98a00",
+                       label=<<b>Redis Cluster</b><br/>free units in 16 buckets / event<br/>fast allocator · <i>not</i> source of truth>];
+                pg    [shape=cylinder, fillcolor="#fff7e6", color="#c98a00",
+                       label=<<b>Postgres</b> (via PgBouncer)<br/>primary + sync standby in another AZ<br/>reservations · payments · orders · outbox<br/><b>UNIQUE (event, unit) while live</b>>];
+            }
+        }
+
+        subgraph cluster_async {
+            label=<async pipeline · at-least-once delivery, idempotent consumers>;
+            style="rounded"; color="#aaaaaa"; fontcolor="#555555";
+            relay [label=<Outbox relay / CDC>];
+            kafka [shape=box3d, fillcolor="#f2f2f2", label=<<b>Kafka</b><br/>key = reservation id · RF 3 · acks=all>];
+            tix   [label=<Ticket issuer>];
+            notif [label=<Notifications>];
+            rm    [shape=cylinder, fillcolor="#fff7e6", color="#c98a00", label=<Order history<br/>NoSQL read model>];
+            an    [shape=cylinder, fillcolor="#fff7e6", color="#c98a00", label=<Analytics<br/>warehouse>];
+        }
+
+        subgraph cluster_platform {
+            label=<cross-cutting>;
+            style="rounded"; color="#aaaaaa"; fontcolor="#555555";
+            obs [label=<<b>Observability</b><br/>OTel traces · metrics · logs<br/>SLO burn-rate alerts · invariant checks>];
+            ff  [label=<<b>Feature flags / kill switches</b><br/>pause sale · extend holds · shed reads>];
+        }
+    }
+
+    psp [label=<<b>PSP</b> (third party)<br/>own rate limit · timeouts<br/>idempotency keys · webhooks>,
+         fillcolor="#fdecec", color="#c0392b"];
+    dr  [shape=cylinder, fillcolor="#fff7e6", color="#c98a00",
+         label=<<b>DR region</b><br/>async replica (RPO ≤ 5 s)<br/>standby stack>];
+
+    // layout hints
+    { rank=same; cdn; waf; wr; }
+    { rank=same; gw; ac; }
+    { rank=same; rs; ps; wk; }
+    { rank=same; redis; pg; psp; }
+    { rank=same; relay; kafka; dr; }
+
+    // request flow
+    clients -> cdn  [label=" browse, queue polls\n (served from cache)"];
+    clients -> waf  [label=" join queue"];
+    waf -> wr;
+    wr -> gw        [label=" admitted:\n short-lived signed token", penwidth=1.6, color="#3b6fd8"];
+    gw -> rs        [penwidth=1.6];
+    gw -> ps        [penwidth=1.6];
+    rs -> redis     [label=" ① take a free unit\n (Lua, ~1 ms)", penwidth=1.6];
+    rs -> pg        [label=" ② INSERT hold\n = owns the unit", penwidth=1.6];
+    ps -> psp       [label=" ③ PENDING row committed,\n then charge with\n key reservation:attempt", penwidth=1.6, color="#c0392b"];
+    psp -> ps       [label=" webhooks", style=dashed, color="#c0392b"];
+    ps -> pg        [label=" ④ SUCCEEDED + CONFIRMED\n + order + outbox in one tx", penwidth=1.6];
+
+    // background
+    wk -> redis     [style=dashed];
+    wk -> pg        [style=dashed];
+    wk -> psp       [style=dashed, label=" replay key for UNKNOWN,\n refund orphans", color="#c0392b"];
+
+    // admission feedback loop
+    ac -> wr        [style=dotted, label=" release rate", constraint=false];
+    cdn -> gw       [style=dotted, label=" cache miss only\n (~1/s per PoP)", constraint=false];
+
+    // async + replication
+    pg -> relay     [label=" outbox"];
+    relay -> kafka;
+    kafka -> tix;
+    kafka -> notif;
+    kafka -> rm;
+    kafka -> an;
+    pg -> dr        [style=bold, label=" async replication", color="#c98a00"];
+
+    // keep the platform box under the pipeline
+    tix -> obs [style=invis];
+    notif -> ff [style=invis];
+}

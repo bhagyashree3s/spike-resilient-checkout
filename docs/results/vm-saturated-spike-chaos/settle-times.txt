@@ -1,0 +1,6 @@
+# Time from payment row creation to final state (SUCCEEDED or FAILED), from Postgres
+ event_id | settled_payments | settled_after_10s | p50_settle_s | p99_settle_s | max_settle_s 
+----------+------------------+-------------------+--------------+--------------+--------------
+ spike-3  |            52735 |              3304 |         0.43 |         18.8 |         40.8
+(1 row)
+

@@ -1,0 +1,41 @@
+# Integration tests in the first Mac run (race-detector pass). The failure was a test-isolation bug, fixed afterwards: see docs/load-test-results.md.
+=== integration tests against real Postgres + Redis (race detector on) (12:22:49)
+=== RUN   TestNoOversellUnderConcurrency
+--- PASS: TestNoOversellUnderConcurrency (0.21s)
+=== RUN   TestHotSeatHasExactlyOneWinner
+--- PASS: TestHotSeatHasExactlyOneWinner (0.02s)
+=== RUN   TestRedisLostWritesCannotOversell
+--- PASS: TestRedisLostWritesCannotOversell (0.04s)
+=== RUN   TestLeakedUnitIsReturned
+--- PASS: TestLeakedUnitIsReturned (0.00s)
+=== RUN   TestReserveIsIdempotent
+--- PASS: TestReserveIsIdempotent (0.00s)
+=== RUN   TestHappyPathCreatesOrderAndOutbox
+--- PASS: TestHappyPathCreatesOrderAndOutbox (0.00s)
+=== RUN   TestConcurrentCheckoutClicksChargeOnce
+--- PASS: TestConcurrentCheckoutClicksChargeOnce (0.00s)
+=== RUN   TestCrashAfterChargeIsCompletedByReconciler
+    integration_test.go:383: customer charged 2 times, want 1 (replay must reuse the idempotency key)
+--- FAIL: TestCrashAfterChargeIsCompletedByReconciler (0.00s)
+=== RUN   TestTimeoutKeepsUnitAndReconciles
+--- PASS: TestTimeoutKeepsUnitAndReconciles (2.01s)
+=== RUN   TestDeclineKeepsHoldThenRetrySucceeds
+--- PASS: TestDeclineKeepsHoldThenRetrySucceeds (0.01s)
+=== RUN   TestPSPDownMeansNoChargeAndHoldKept
+--- PASS: TestPSPDownMeansNoChargeAndHoldKept (0.01s)
+=== RUN   TestExpiredHoldCannotBePaidAndUnitReturns
+--- PASS: TestExpiredHoldCannotBePaidAndUnitReturns (1.21s)
+=== RUN   TestOtherUsersCannotPayOrSeeAHold
+--- PASS: TestOtherUsersCannotPayOrSeeAHold (0.01s)
+=== RUN   TestTicketsExactlyOnceDespiteRedelivery
+--- PASS: TestTicketsExactlyOnceDespiteRedelivery (2.29s)
+=== RUN   TestNotAttemptedChargesDoNotUseUpAttempts
+--- PASS: TestNotAttemptedChargesDoNotUseUpAttempts (0.03s)
+=== RUN   TestOpenBreakerStartsNoAttempt
+--- PASS: TestOpenBreakerStartsNoAttempt (0.01s)
+=== RUN   TestCrashedConsumersMessagesAreReclaimed
+--- PASS: TestCrashedConsumersMessagesAreReclaimed (1.74s)
+FAIL
+FAIL	flashsale/internal/integration	8.195s
+FAIL
+INTEGRATION TESTS FAILED

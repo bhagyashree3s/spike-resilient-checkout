@@ -1,0 +1,19 @@
+
+event baseline-2: 20000 units: 18614 sold, 1184 held, 0 paying, 202 free | PSP ledger: 18614 kept charges, 0 declined, 0 refunded
+
+  [PASS] no unit sold twice                                   0 units with >1 order
+  [PASS] no unit with two live reservations                   0 units
+  [PASS] orders <= inventory                                  18614 orders for 20000 units
+  [PASS] each confirmed hold: 1 order + 1 paid payment        0 violations
+  [PASS] every order's reservation is CONFIRMED               0 orphan orders
+  [PASS] no customer charged twice (PSP ledger)               0 reservations with >1 kept charge
+  [PASS] no charge without an order (PSP ledger)              0 kept charges with no order
+  [PASS] no order without a kept charge                       0 orders
+  [PASS] inventory conserved (Redis free vs Postgres owned)   202 free, 19798 owned, 0 in flight, 0 double-listed, 0 leaked
+  [PASS] no overdue holds (sweeper keeping up)                0
+  [PASS] no unresolved payments                               0 PENDING/UNKNOWN
+  [PASS] no refunds outstanding                               0
+  [PASS] exactly one ticket per order                         0 orders without a ticket
+  [PASS] outbox drained                                       0 unpublished
+
+all invariants hold

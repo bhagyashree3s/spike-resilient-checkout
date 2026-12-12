@@ -1,0 +1,9 @@
+# Time from payment row creation to final state (SUCCEEDED or FAILED), from Postgres
+ event_id | settled_payments | settled_after_10s | p50_settle_s | p99_settle_s | max_settle_s 
+----------+------------------+-------------------+--------------+--------------+--------------
+ spike-1  |            52466 |              4240 |         0.22 |        332.3 |        543.5
+(1 row)
+
+# Server log: 'payments unresolved past stuck threshold (5m)' warnings: 22, first and last:
+{"time":"2026-12-11T00:20:43.96831853+05:30","level":"WARN","msg":"payments unresolved past stuck threshold","count":160,"threshold":300000000000}
+{"time":"2026-12-11T00:24:51.801682624+05:30","level":"WARN","msg":"payments unresolved past stuck threshold","count":1,"threshold":300000000000}

@@ -1,0 +1,9 @@
+# Server WARN/ERROR lines from the final Mac spike run (full log not committed). 466 of them are the 1% simulated crashes after a charge.
+{"time":"2026-12-12T12:45:54.756562+05:30","level":"WARN","msg":"inventory repaired","event":"mac-baseline-1797058558","removed_from_pool":0,"returned_to_pool":1000}
+{"time":"2026-12-12T12:46:00.139304+05:30","level":"WARN","msg":"psp breaker state changed","state":"open"}
+{"time":"2026-12-12T12:46:05.139773+05:30","level":"WARN","msg":"psp breaker state changed","state":"half-open"}
+{"time":"2026-12-12T12:46:05.141849+05:30","level":"WARN","msg":"psp breaker state changed","state":"open"}
+{"time":"2026-12-12T12:46:06.626011+05:30","level":"WARN","msg":"inventory repaired","event":"mac-spike-1797059751","removed_from_pool":200,"returned_to_pool":0}
+{"time":"2026-12-12T12:46:10.144715+05:30","level":"WARN","msg":"psp breaker state changed","state":"half-open"}
+{"time":"2026-12-12T12:46:10.322239+05:30","level":"WARN","msg":"psp breaker state changed","state":"closed"}
+# plus 466 lines: checkout failed, err=chaos: simulated crash after charge

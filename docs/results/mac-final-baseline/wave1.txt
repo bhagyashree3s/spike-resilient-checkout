@@ -1,0 +1,21 @@
+spike: 40000 users, 0 -> 2000 arrivals/s over 10s, 400 admitted at once
+
+finished in 56.243s (arrivals took 25s); 58228 HTTP requests, 1035 req/s avg, 0 client retries
+
+latency (ms)        count       p50       p95       p99       max
+reserve             40000       0.6       2.2       4.4      99.0
+checkout            18228     151.5     241.9     249.6     332.1
+status                  0       0.0       0.0       0.0       0.0
+waiting room        40000   28162.3   35415.1   35986.0   36125.3
+
+user outcomes:
+  abandoned_hold                         4583
+  confirmed                             18228
+  reserve_held                          22811
+  reserve_sold_out                      13244
+  reserve_unit_taken                     3945
+
+HTTP status by endpoint (0 = client-side timeout or network error):
+  checkout 200                          18228
+  reserve 201                           22811
+  reserve 409                           17189

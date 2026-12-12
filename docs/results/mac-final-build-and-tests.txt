@@ -1,0 +1,98 @@
+# Build and tests on macOS with the real drivers (pgx v5.7.2, go-redis v9.7.0), from the final run's log.
+
+=== machine (12:45:26)
+ProductName:		macOS ProductVersion:		26.6 BuildVersion:		25G72 
+arm64
+cpus: 10  memory: 16 GB
+
+=== Homebrew (12:45:26)
+Homebrew 7.0.21
+
+=== tools (12:45:26)
+go version go1.27.5 darwin/arm64
+
+=== start Postgres and Redis (12:45:27)
+localhost:5432 - accepting connections
+PONG
+postgres ok: PostgreSQL 16.16 (Homebrew) on aarch64-apple-darwin25.6.0, compiled by Apple clang version 21.0.0 (clang-2100.4.1.1), 64-bit
+
+=== go mod tidy (downloads the real pgx and go-redis, writes go.sum) (12:45:27)
+module flashsale
+
+go 1.24
+
+require (
+	github.com/jackc/pgx/v5 v5.7.2
+	github.com/redis/go-redis/v9 v9.7.0
+)
+
+require (
+	github.com/cespare/xxhash/v2 v2.2.0 // indirect
+	github.com/dgryski/go-rendezvous v0.0.0-20200823014737-9f7001d12a5f // indirect
+	github.com/jackc/pgpassfile v1.0.0 // indirect
+	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
+	github.com/jackc/puddle/v2 v2.2.2 // indirect
+	golang.org/x/crypto v0.31.0 // indirect
+	golang.org/x/sync v0.10.0 // indirect
+	golang.org/x/text v0.21.0 // indirect
+)
+
+=== vet + build (12:45:27)
+flashsale
+loadgen
+mockpsp
+
+=== unit tests (12:45:28)
+?   	flashsale/cmd/flashsale	[no test files]
+?   	flashsale/cmd/loadgen	[no test files]
+?   	flashsale/cmd/mockpsp	[no test files]
+?   	flashsale/internal/api	[no test files]
+?   	flashsale/internal/config	[no test files]
+ok  	flashsale/internal/integration	8.696s
+?   	flashsale/internal/inventory	[no test files]
+?   	flashsale/internal/metrics	[no test files]
+?   	flashsale/internal/payment	[no test files]
+ok  	flashsale/internal/psp	1.945s
+?   	flashsale/internal/reservation	[no test files]
+ok  	flashsale/internal/resilience	0.518s
+?   	flashsale/internal/store	[no test files]
+?   	flashsale/internal/worker	[no test files]
+?   	flashsale/migrations	[no test files]
+
+=== integration tests against real Postgres + Redis (race detector on) (12:45:37)
+=== RUN   TestNoOversellUnderConcurrency
+--- PASS: TestNoOversellUnderConcurrency (0.20s)
+=== RUN   TestHotSeatHasExactlyOneWinner
+--- PASS: TestHotSeatHasExactlyOneWinner (0.03s)
+=== RUN   TestRedisLostWritesCannotOversell
+--- PASS: TestRedisLostWritesCannotOversell (0.04s)
+=== RUN   TestLeakedUnitIsReturned
+--- PASS: TestLeakedUnitIsReturned (0.00s)
+=== RUN   TestReserveIsIdempotent
+--- PASS: TestReserveIsIdempotent (0.00s)
+=== RUN   TestHappyPathCreatesOrderAndOutbox
+--- PASS: TestHappyPathCreatesOrderAndOutbox (0.01s)
+=== RUN   TestConcurrentCheckoutClicksChargeOnce
+--- PASS: TestConcurrentCheckoutClicksChargeOnce (0.00s)
+=== RUN   TestCrashAfterChargeIsCompletedByReconciler
+--- PASS: TestCrashAfterChargeIsCompletedByReconciler (0.00s)
+=== RUN   TestTimeoutKeepsUnitAndReconciles
+--- PASS: TestTimeoutKeepsUnitAndReconciles (2.02s)
+=== RUN   TestDeclineKeepsHoldThenRetrySucceeds
+--- PASS: TestDeclineKeepsHoldThenRetrySucceeds (0.01s)
+=== RUN   TestPSPDownMeansNoChargeAndHoldKept
+--- PASS: TestPSPDownMeansNoChargeAndHoldKept (0.01s)
+=== RUN   TestExpiredHoldCannotBePaidAndUnitReturns
+--- PASS: TestExpiredHoldCannotBePaidAndUnitReturns (1.21s)
+=== RUN   TestOtherUsersCannotPayOrSeeAHold
+--- PASS: TestOtherUsersCannotPayOrSeeAHold (0.00s)
+=== RUN   TestTicketsExactlyOnceDespiteRedelivery
+--- PASS: TestTicketsExactlyOnceDespiteRedelivery (2.28s)
+=== RUN   TestNotAttemptedChargesDoNotUseUpAttempts
+--- PASS: TestNotAttemptedChargesDoNotUseUpAttempts (0.02s)
+=== RUN   TestOpenBreakerStartsNoAttempt
+--- PASS: TestOpenBreakerStartsNoAttempt (0.01s)
+=== RUN   TestCrashedConsumersMessagesAreReclaimed
+--- PASS: TestCrashedConsumersMessagesAreReclaimed (1.74s)
+PASS
+ok  	flashsale/internal/integration	9.247s

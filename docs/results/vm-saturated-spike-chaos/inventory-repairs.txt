@@ -1,0 +1,6 @@
+# Inventory conservation passes that changed something (server log)
+00:54:17.695 removed_from_pool 16 returned_to_pool 0
+00:54:25.476 removed_from_pool 200 returned_to_pool 0
+00:54:44.634 removed_from_pool 0 returned_to_pool 339
+00:56:07.979 removed_from_pool 0 returned_to_pool 165
+total removed 216 returned 504

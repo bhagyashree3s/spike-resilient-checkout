@@ -1,0 +1,26 @@
+spike: 30000 users, 0 -> 3000 arrivals/s over 5s, 1500 admitted at once
+
+finished in 1m8.228s (arrivals took 12.501s); 30797 HTTP requests, 451 req/s avg, 1 client retries
+
+latency (ms)        count       p50       p95       p99       max
+reserve             30000       3.5      10.2      22.3      56.1
+checkout              357     161.7     258.2    2010.5    2030.1
+status                440       1.2       4.4      14.8      31.0
+waiting room        30000       0.0       0.0       0.0       2.7
+
+user outcomes:
+  confirmed                               312
+  declined_gave_up                          1
+  declined_retrying_with_new_card          18
+  reserve_held                            338
+  reserve_sold_out                      29662
+  still_processing_at_poll_timeout         25
+
+HTTP status by endpoint (0 = client-side timeout or network error):
+  checkout 200                            312
+  checkout 202                             25
+  checkout 402                             19
+  checkout 503                              1
+  reserve 201                             338
+  reserve 409                           29662
+  status 200                              440

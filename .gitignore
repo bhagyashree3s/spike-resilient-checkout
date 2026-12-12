@@ -1,0 +1,19 @@
+# secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# build output
+/bin/
+*.test
+*.out
+
+# load test output (commit curated results under docs/ instead)
+/loadtest/results/
+
+# editors / OS
+.idea/
+.vscode/
+.DS_Store

@@ -1,0 +1,39 @@
+# Intermediate run (after the reconciler fix, before the review fixes). Kept as evidence for the
+# 'checkout 409 = too_many_payment_attempts' issue (34 buyers) described in load-test-results.md.
+spike: 150000 users, 0 -> 6000 arrivals/s over 10s, 1500 admitted at once
+
+finished in 2m40.505s (arrivals took 30.001s); 235673 HTTP requests, 1468 req/s avg, 19238 client retries
+
+latency (ms)        count       p50       p95       p99       max
+reserve            157090     293.4     480.6     835.9    1399.4
+checkout            56619     762.9    1153.9    2633.7    3630.9
+status              21964     279.7     361.6     745.8    1273.0
+waiting room       150000  100767.7  113435.7  113980.4  114075.1
+
+user outcomes:
+  abandoned_hold                        12300
+  checkout_error                          195
+  checkout_http_409                        34
+  confirmed                             46412
+  confirmed_after_processing             3113
+  declined_gave_up                        110
+  declined_retrying_with_new_card        2376
+  payment_failed_after_processing          72
+  reserve_error                            14
+  reserve_held                          62236
+  reserve_sold_out                      72940
+  reserve_unit_taken                    14810
+
+HTTP status by endpoint (0 = client-side timeout or network error):
+  checkout 0                                7
+  checkout 200                          46412
+  checkout 202                           3185
+  checkout 402                           2486
+  checkout 409                             34
+  checkout 503                           4495
+  reserve 200                             214
+  reserve 201                           62022
+  reserve 409                           87750
+  reserve 503                            7104
+  status 200                            13993
+  status 503                             7971

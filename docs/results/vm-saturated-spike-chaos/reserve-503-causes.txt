@@ -1,0 +1,6 @@
+# Causes of reserve 503s in wave 1 (server log, 'reserve failed' lines) plus bulkhead sheds (metric)
+shed by reserve bulkhead (flashsale_load_shed_total{class="reserve"}): 2813
+   1887 context deadline exceeded
+    186 write tcp 127.0.0.1
+     97 dial tcp 127.0.0.1:5432: i/o timeout
+     67 read tcp 127.0.0.1

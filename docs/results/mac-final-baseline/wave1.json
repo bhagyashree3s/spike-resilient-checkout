@@ -1,0 +1,57 @@
+{
+  "avg_rps": 1035.2856326799713,
+  "client_retries": 0,
+  "config": {
+    "admitted_at_once": 400,
+    "checkout_ratio": 0.8,
+    "hot_seats": 100,
+    "peak_arrivals_per_sec": 2000,
+    "ramp": "10s",
+    "snipe_ratio": 0.1,
+    "users": 40000
+  },
+  "elapsed_seconds": 56.2434155,
+  "http_requests": 58228,
+  "http_status": {
+    "checkout 200": 18228,
+    "reserve 201": 22811,
+    "reserve 409": 17189
+  },
+  "latency_ms": {
+    "checkout": {
+      "count": 18228,
+      "p50_ms": 151.46,
+      "p95_ms": 241.937,
+      "p99_ms": 249.621,
+      "max_ms": 332.089
+    },
+    "reserve": {
+      "count": 40000,
+      "p50_ms": 0.576,
+      "p95_ms": 2.184,
+      "p99_ms": 4.367,
+      "max_ms": 98.99
+    },
+    "status": {
+      "count": 0,
+      "p50_ms": 0,
+      "p95_ms": 0,
+      "p99_ms": 0,
+      "max_ms": 0
+    }
+  },
+  "user_outcomes": {
+    "abandoned_hold": 4583,
+    "confirmed": 18228,
+    "reserve_held": 22811,
+    "reserve_sold_out": 13244,
+    "reserve_unit_taken": 3945
+  },
+  "waiting_room_ms": {
+    "count": 40000,
+    "p50_ms": 28162.316,
+    "p95_ms": 35415.112,
+    "p99_ms": 35986.003,
+    "max_ms": 36125.315
+  }
+}
